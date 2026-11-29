@@ -1605,12 +1605,14 @@ export class UsageDb {
   // label when metadata establishes they are the same source) before selecting
   // the winning owner device. Unidentified LiteLLM sources retain their own
   // CLI identity so unrelated proxies are never collapsed.
-  cloudServerSourceOwners() {
+  cloudServerSourceOwners(localRecords = null) {
+    const localRef = Array.isArray(localRecords) ? localRecords : null
     if (
       this._cloudOwnersMemo &&
       this._cloudOwnersMemo.seq === this._mutationSeq &&
       this._cloudOwnersMemo.activeCursorUserId === this._activeCursorUserId &&
-      this._cloudOwnersMemo.lastIngested === this._lastIngestedRecords
+      this._cloudOwnersMemo.lastIngested === this._lastIngestedRecords &&
+      this._cloudOwnersMemo.localRef === localRef
     ) {
       return this._cloudOwnersMemo.owners
     }
@@ -1764,6 +1766,49 @@ export class UsageDb {
         total: Number(r.hour_total) || 0,
         synced: Number(r.synced) || 0,
       })
+    }
+
+    // When merging with fresh local records (recordsForDevice('account')), let
+    // the current device's unuploaded local Cursor totals compete for hourly
+    // ownership so a fuller local refresh is never discarded in favor of a
+    // smaller cloud bucket from an older device.
+    if (localRef && localRef.length) {
+      const curDev = devices.find((d) => d.isCurrent && !d.revoked)
+      if (curDev) {
+        const localCursorByHour = new Map()
+        for (const r of localRef) {
+          if (r?.cli !== 'cursor') continue
+          const h = floorHourLocal(r.ts)
+          localCursorByHour.set(h, (localCursorByHour.get(h) || 0) + (Number(r.total) || 0))
+        }
+        if (localCursorByHour.size) {
+          const idKey = identityFor(curDev.id, 'cursor')
+          recordIdentityCli(idKey, 'cursor')
+          if (!owners.has(idKey)) {
+            owners.set(idKey, curDev.id)
+            canonicalCliByIdentity.set(idKey, 'cursor')
+          }
+          if (!owners.has('cursor')) {
+            owners.set('cursor', owners.get(idKey))
+          }
+          let list = cursorEntriesByIdentity.get(idKey)
+          if (!list) {
+            list = []
+            cursorEntriesByIdentity.set(idKey, list)
+          }
+          const maxDevSynced = devices.reduce((m, d) => Math.max(m, Number(d.lastSyncAt) || 0), 0)
+          const freshSynced = Math.max(Number(curDev.lastSyncAt) || 0, maxDevSynced) + 1
+          for (const [hour, localTotal] of localCursorByHour.entries()) {
+            const existing = list.find((e) => e.keyId === curDev.id && e.hour === hour)
+            if (existing) {
+              if (localTotal > existing.total) existing.total = localTotal
+              if (freshSynced > existing.synced) existing.synced = freshSynced
+            } else {
+              list.push({ keyId: curDev.id, hour, total: localTotal, synced: freshSynced })
+            }
+          }
+        }
+      }
     }
 
     const cursorOwnersByIdentity = new Map()
@@ -1957,6 +2002,7 @@ export class UsageDb {
       seq: this._mutationSeq,
       activeCursorUserId: this._activeCursorUserId,
       lastIngested: this._lastIngestedRecords,
+      localRef,
       owners,
     }
     return owners
@@ -2193,7 +2239,7 @@ export class UsageDb {
     }
 
     if (eff === 'account') {
-      const owners = this.cloudServerSourceOwners()
+      const owners = this.cloudServerSourceOwners(local)
       const curKeyId = curDev?.id || null
 
       // Reconcile local LiteLLM display renames with raw model IDs so local
@@ -2224,6 +2270,7 @@ export class UsageDb {
       const keptLocal = []
       const pendingAliasLocal = []
       const localCoveredServerDevIds = new Set()
+      const localCoveredCursorHours = new Set()
       const localCoveredCurDevHours = new Set()
       for (const r of local) {
         const rHour = floorHourLocal(r.ts)
@@ -2251,7 +2298,10 @@ export class UsageDb {
           }
           if (curOwns) {
             keptLocal.push(normalizedRec)
-            if (curKeyId) localCoveredServerDevIds.add(`${idKey}|${curKeyId}`)
+            if (curKeyId) {
+              if (r.cli === 'cursor') localCoveredCursorHours.add(`${idKey}|${curKeyId}|${rHour}`)
+              else localCoveredServerDevIds.add(`${idKey}|${curKeyId}`)
+            }
             localCoveredCurDevHours.add(`${rHour}|${r.cli}|${r.model}`)
           } else {
             const dk = `${serverSourceBucketMs(rHour)}|${canonCli}|${rawM}`
@@ -2270,7 +2320,11 @@ export class UsageDb {
         if (!keepCloudRow(r, 'account', owners)) continue
         if (isServerSourceCli(r.cli)) {
           const idKey = owners.identityFor(r.key_id, r.cli)
-          if (localCoveredServerDevIds.has(`${idKey}|${r.key_id}`)) continue
+          if (r.cli === 'cursor') {
+            if (localCoveredCursorHours.has(`${idKey}|${r.key_id}|${r.hour}`)) continue
+          } else if (localCoveredServerDevIds.has(`${idKey}|${r.key_id}`)) {
+            continue
+          }
         } else if (curKeyId && r.key_id === curKeyId) {
           if (localCoveredCurDevHours.has(`${r.hour}|${r.cli}|${r.model}`)) continue
         }

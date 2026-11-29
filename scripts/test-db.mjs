@@ -582,6 +582,34 @@ if (distinctCursorAcc.totals.all.total !== 300) {
     )
   }
 
+  // Fresh unuploaded local Cursor refresh on current device (1200) must beat
+  // older device's cloud bucket (900) even when current device's stale cloud
+  // bucket only had 400.
+  const freshLocalRecs = [
+    {
+      ts: hBoundary,
+      hour: hBoundary,
+      cli: 'cursor',
+      model: 'claude-4.5',
+      input: 600,
+      output: 600,
+      cacheRead: 0,
+      cacheCreate: 0,
+      reasoning: 0,
+      total: 1200,
+      cost: 12.0,
+      turns: 6,
+      sessionId: 'local',
+      project: 'cursor',
+    },
+  ]
+  const freshAccRecs = db.recordsForDevice('account', freshLocalRecs).filter((r) => r.cli === 'cursor')
+  const freshTotal = freshAccRecs.reduce((s, r) => s + r.total, 0)
+  // Expected: 100 (earliest) + 1000 (gap1) + 2000 (gap2) + 1200 (fresh local > 900 cloud) + 500 (newest) = 4800
+  if (freshTotal !== 4800) {
+    throw new Error(`Expected fresh local Cursor bucket (1200) to win over older cloud (900) for total 4800, got ${freshTotal}`)
+  }
+
   // Verify legacy misaligned Cursor rows (e.g. older UTC 12:00Z vs newer Kolkata
   // 12:30Z) do not let the older device suppress the newer device's usage, while
   // duplicate copies (12:00Z vs 11:30Z) still deduplicate without doubling.
