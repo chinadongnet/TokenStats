@@ -1668,11 +1668,15 @@ export class UsageDb {
     }
 
     const rows = this.rows(
-      `SELECT h.cli, h.key_id, MIN(h.hour) AS min_hour, MAX(h.hour) AS max_hour, COALESCE(d.last_sync_at, 0) AS synced
+      `SELECT h.cli, h.key_id,
+              CASE WHEN h.cli = 'cursor' THEN (h.hour / 3600000) * 3600000
+                   ELSE (h.hour / 86400000) * 86400000 END AS bucket,
+              SUM(h.total) AS bucket_total,
+              COALESCE(d.last_sync_at, 0) AS synced
        FROM cloud_usage_hourly h
        JOIN cloud_devices d ON d.id = h.key_id
-       WHERE d.revoked = 0
-       GROUP BY h.cli, h.key_id
+       WHERE d.revoked = 0 AND (h.cli = 'cursor' OR h.cli LIKE 'litellm:%')
+       GROUP BY h.cli, h.key_id, bucket
        ORDER BY synced DESC, h.cli ASC`
     )
 
@@ -1718,7 +1722,15 @@ export class UsageDb {
 
     const owners = new Map()
     const canonicalCliByIdentity = new Map()
-    const devSpanByIdentity = new Map()
+    // Per-identity, per-bucket competing devices:
+    // - cursor: 1-hour buckets (events are immutable/append-only; higher total
+    //   wins partial boundary hours, tie-breaking by newer sync, and devices
+    //   with data fill multi-day gaps left by the newest-synced device).
+    // - litellm:*: 1-UTC-day buckets (matches fractional-hour TZ offsets like
+    //   11:30 UTC vs 12:00 UTC; newer sync wins within a day so hidden/renamed
+    //   models on the active device take precedence, while older devices still
+    //   preserve archived days outside the 35-day API window).
+    const bucketCandidates = new Map() // idKey -> Map<bucketMs, Map<keyId, { total, synced }>>
     for (const r of rows) {
       if (!isServerSourceCli(r.cli)) continue
       const idKey = identityFor(r.key_id, r.cli)
@@ -1730,52 +1742,61 @@ export class UsageDb {
       if (!owners.has(r.cli)) {
         owners.set(r.cli, owners.get(idKey))
       }
-      let devMap = devSpanByIdentity.get(idKey)
-      if (!devMap) {
-        devMap = new Map()
-        devSpanByIdentity.set(idKey, devMap)
+      let byBucket = bucketCandidates.get(idKey)
+      if (!byBucket) {
+        byBucket = new Map()
+        bucketCandidates.set(idKey, byBucket)
       }
-      const prev = devMap.get(r.key_id)
-      const minB = serverSourceBucketMs(r.min_hour)
-      const maxB = serverSourceBucketMs(r.max_hour)
+      const bucket = Number(r.bucket)
+      let byDev = byBucket.get(bucket)
+      if (!byDev) {
+        byDev = new Map()
+        byBucket.set(bucket, byDev)
+      }
+      const prev = byDev.get(r.key_id)
+      const total = Number(r.bucket_total) || 0
+      const synced = Number(r.synced) || 0
       if (!prev) {
-        devMap.set(r.key_id, { keyId: r.key_id, minBucket: minB, maxBucket: maxB, synced: Number(r.synced) || 0 })
+        byDev.set(r.key_id, { total, synced })
       } else {
-        if (minB < prev.minBucket) prev.minBucket = minB
-        if (maxB > prev.maxBucket) prev.maxBucket = maxB
+        prev.total += total
+        if (synced > prev.synced) prev.synced = synced
       }
     }
 
-    // Build per-identity historical coverage segments using normalized UTC-day
-    // server-source buckets so fractional-hour timezone offsets (e.g. 11:30 UTC
-    // in Asia/Kolkata vs 12:00 UTC for the same LiteLLM daily bucket) are
-    // recognized as the same server bucket rather than older history.
-    const segmentsByIdentity = new Map()
-    for (const [idKey, devMap] of devSpanByIdentity.entries()) {
-      const ordered = [...devMap.values()].sort((a, b) => b.synced - a.synced)
-      const segs = []
-      let earliest = Infinity
-      for (const d of ordered) {
-        if (!segs.length) {
-          segs.push({ keyId: d.keyId, fromBucket: d.minBucket, toBucket: Infinity })
-          earliest = d.minBucket
-        } else if (d.minBucket < earliest) {
-          segs.push({ keyId: d.keyId, fromBucket: d.minBucket, toBucket: earliest })
-          earliest = d.minBucket
+    const bucketOwnersByIdentity = new Map()
+    for (const [idKey, byBucket] of bucketCandidates.entries()) {
+      const isCursor = idKey.startsWith('cursor:')
+      const winners = new Map()
+      for (const [bucket, byDev] of byBucket.entries()) {
+        let bestKey = null
+        let bestTotal = -1
+        let bestSynced = -1
+        for (const [keyId, info] of byDev.entries()) {
+          const better = isCursor
+            ? info.total > bestTotal || (info.total === bestTotal && info.synced > bestSynced)
+            : info.synced > bestSynced || (info.synced === bestSynced && info.total > bestTotal)
+          if (better) {
+            bestKey = keyId
+            bestTotal = info.total
+            bestSynced = info.synced
+          }
         }
+        if (bestKey) winners.set(bucket, bestKey)
       }
-      segmentsByIdentity.set(idKey, segs)
+      bucketOwnersByIdentity.set(idKey, winners)
     }
 
     owners.identityFor = identityFor
     owners.ownerForHour = (idKey, hour) => {
-      const segs = segmentsByIdentity.get(idKey)
-      if (!segs || !segs.length) return owners.get(idKey) || null
-      const b = serverSourceBucketMs(hour)
-      for (const s of segs) {
-        if (b >= s.fromBucket && b < s.toBucket) return s.keyId
+      const winners = bucketOwnersByIdentity.get(idKey)
+      if (winners && winners.size) {
+        const b = idKey.startsWith('cursor:')
+          ? Math.floor(Number(hour) / 3600000) * 3600000
+          : serverSourceBucketMs(hour)
+        if (winners.has(b)) return winners.get(b)
       }
-      return segs[segs.length - 1].keyId
+      return owners.get(idKey) || null
     }
     owners.canonicalCliFor = (keyId, cli) => {
       if (!String(cli || '').startsWith('litellm:')) return cli

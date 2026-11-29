@@ -932,7 +932,7 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
       return e
     }
     if (cr && Array.isArray(cr.windows) && cr.windows.length) {
-      return { ...e, windows: cr.windows, renewal: cr.renewal || e.renewal }
+      return { ...e, windows: cr.windows, renewal: e.renewal || cr.renewal }
     }
     return e
   })

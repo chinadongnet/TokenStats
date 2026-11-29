@@ -527,6 +527,62 @@ if (distinctCursorAcc.totals.all.total !== 300) {
   throw new Error(`Expected distinct Cursor accounts (100 + 200) to sum to 300, got ${distinctCursorAcc.totals.all.total}`)
 }
 
+// Verify same Cursor account across devices fills multi-day gaps and prefers
+// fuller partial boundary hours without double-counting overlapping hours.
+{
+  const { computeCycleDashboard } = await import('../src/main/core/subscriptions.js')
+  const gapNow = Date.UTC(2026, 10, 29, 8, 0, 0) // 2026-11-29 16:00+08
+  const hEarliest = Date.UTC(2026, 9, 10, 4, 0, 0) // prev cycle (Oct 7..Nov 7)
+  const hGap1 = Date.UTC(2026, 9, 25, 4, 0, 0) // prev cycle gap on dev-new
+  const hGap2 = Date.UTC(2026, 10, 15, 4, 0, 0) // cur cycle gap on dev-new
+  const hBoundary = Date.UTC(2026, 10, 23, 4, 0, 0) // partial on dev-new (400), fuller on dev-old (900)
+  const hNewest = Date.UTC(2026, 10, 28, 4, 0, 0) // only on dev-new (500)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-new',
+    devices: [
+      { id: 'dev-new', name: 'CDH-3090', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+      { id: 'dev-old', name: 'cdg-devpc', lastSyncAt: gapNow - 3 * 86400000, revoked: false, isCurrent: false },
+    ],
+    snapshots: [
+      { keyId: 'dev-new', updatedAt: gapNow, status: { cliMeta: { cursor: { accountId: 'same-cursor-user' } } } },
+      { keyId: 'dev-old', updatedAt: gapNow - 3 * 86400000, status: { cliMeta: { cursor: { accountId: 'same-cursor-user' } } } },
+    ],
+    hours: [
+      // Both devices have earliest hour (100) — must not double-count
+      { keyId: 'dev-new', hour: hEarliest, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-old', hour: hEarliest, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      // Multi-day gaps missing from dev-new, present on dev-old
+      { keyId: 'dev-old', hour: hGap1, cli: 'cursor', model: 'claude-4.5', input: 500, output: 500, total: 1000, cost: 10.0, turns: 5 },
+      { keyId: 'dev-old', hour: hGap2, cli: 'cursor', model: 'claude-4.5', input: 1000, output: 1000, total: 2000, cost: 20.0, turns: 10 },
+      // Partial boundary hour: dev-old (900) must beat dev-new (400)
+      { keyId: 'dev-new', hour: hBoundary, cli: 'cursor', model: 'claude-4.5', input: 200, output: 200, total: 400, cost: 4.0, turns: 2 },
+      { keyId: 'dev-old', hour: hBoundary, cli: 'cursor', model: 'claude-4.5', input: 450, output: 450, total: 900, cost: 9.0, turns: 4 },
+      // Latest hour only on dev-new
+      { keyId: 'dev-new', hour: hNewest, cli: 'cursor', model: 'claude-4.5', input: 250, output: 250, total: 500, cost: 5.0, turns: 3 },
+    ],
+  })
+  const gapOv = db.cloudOverview('account', gapNow)
+  // Expected: 100 (earliest) + 1000 (gap1) + 2000 (gap2) + 900 (max boundary) + 500 (newest) = 4500
+  if (gapOv.totals.all.total !== 4500) {
+    throw new Error(`Expected per-hour Cursor gap-fill total 4500, got ${gapOv.totals.all.total}`)
+  }
+  const gapRecs = db.recordsForDevice('account', [])
+  const dash = computeCycleDashboard(
+    [{ id: 'sub-cursor', name: 'Cursor Ultra', monthlyUsd: 200, startDate: '2026-10-07', active: true, bindings: [{ cli: 'cursor' }] }],
+    gapRecs,
+    gapNow
+  )
+  const plan = dash.plans[0]
+  if (!plan || plan.totalTokens !== 4500 || plan.currentCycle?.tokens !== 3400) {
+    throw new Error(
+      `Expected Cursor Ultra dashboard totalTokens=4500, currentCycle.tokens=3400 (2000+900+500), got ${JSON.stringify({
+        totalTokens: plan?.totalTokens,
+        curTokens: plan?.currentCycle?.tokens,
+      })}`
+    )
+  }
+}
+
 // Verify switching Cursor accounts updates cursorAccountHash, buildStatusSnapshot, and cloudServerSourceOwners
 const { buildStatusSnapshot } = await import('../src/main/core/cloudSync.js')
 const cursorRecsA = [{ cli: 'cursor', ts: nowHour, model: 'claude-4', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, turns: 1, dedupKey: 'cursor-cloud:acct-a:1' }]
