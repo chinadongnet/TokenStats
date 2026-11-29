@@ -384,19 +384,38 @@ export default function App() {
     }
   }, [])
 
-  // If the local calendar day rolled over while idle, refetch snapshot & stats
-  // so the Today tab and quota windows immediately reflect the new day.
+  // If the local calendar day rolled over while idle, or while viewing a
+  // rolling scope (week/month) as time advances, refetch snapshot so expired
+  // usage leaves the displayed totals even without new local file changes.
   const snapDayStart = snap?.ranges?.dayStart
+  const snapGeneratedAt = snap?.generatedAt || 0
   useEffect(() => {
-    if (snapDayStart != null && floorDay(now) !== snapDayStart) {
-      window.api.getSnapshot().then((s) => {
-        if (s) setSnap(s)
-        if (s?.deviceView) setDeviceView(s.deviceView)
+    const curNow = Math.max(now, Date.now())
+    const dayRolled = snapDayStart != null && floorDay(curNow) !== snapDayStart
+    const rollingStale =
+      (scope === 'week' || scope === 'month') &&
+      snapGeneratedAt > 0 &&
+      curNow - snapGeneratedAt >= 30000 &&
+      !document.hidden
+    if (!dayRolled && !rollingStale) return
+    let cancelled = false
+    window.api.getSnapshot().then((s) => {
+      if (cancelled) return
+      if (s) setSnap(s)
+      if (s?.deviceView) setDeviceView(s.deviceView)
+    })
+    if (dayRolled) {
+      window.api.subsResets().then((r) => {
+        if (!cancelled) setResets(r)
       })
-      window.api.subsResets().then(setResets)
-      window.api.subsStats().then((r) => setSubStats(r || []))
+      window.api.subsStats().then((r) => {
+        if (!cancelled) setSubStats(r || [])
+      })
     }
-  }, [now, snapDayStart])
+    return () => {
+      cancelled = true
+    }
+  }, [now, scope, snapDayStart, snapGeneratedAt])
 
   // Screenshot the popup itself. The menu must be gone from the frame first,
   // so give React a beat to re-render before asking main to capture.

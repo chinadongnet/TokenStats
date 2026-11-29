@@ -2323,8 +2323,8 @@ export class UsageDb {
       monthStart: now - 30 * 86400000,
     }
     const dayScope = this.cloudTotalsSince(ranges.dayStart, eff, owners, ranges.dayEnd)
-    const weekScope = this.cloudTotalsSince(ranges.weekStart, eff, owners, ranges.dayEnd)
-    const monthScope = this.cloudTotalsSince(ranges.monthStart, eff, owners, ranges.dayEnd)
+    const weekScope = this.cloudTotalsSince(ranges.weekStart, eff, owners)
+    const monthScope = this.cloudTotalsSince(ranges.monthStart, eff, owners)
     const allScope = this.cloudTotalsSince(0, eff, owners)
 
     const devices = this.listCloudDevices()

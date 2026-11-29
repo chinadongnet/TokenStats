@@ -24,14 +24,15 @@ const record = (ts, total, model) => ({
 
 // Monday 2026-08-03 07:00: verifies
 // - Day is strictly local 00:00 -> 24:00 (no leak from yesterday evening or tomorrow)
-// - Week is rolling 7d ago -> now (includes Sunday evening even on Monday)
+// - Week is rolling 7d ago -> now (includes Sunday evening even on Monday, and
+//   keeps synthetic noon-UTC buckets like LiteLLM in UTC+12..UTC+14)
 // - Month is rolling 30d ago -> now
 // - All includes every historical record
 const now = at(2026, 8, 3, 7)
 const records = [
   record(at(2026, 8, 3, 2), 10, 'today-am'),
   record(at(2026, 8, 3, 20), 6, 'today-pm'),
-  record(at(2026, 8, 4, 0), 7, 'tomorrow-midnight'),
+  record(at(2026, 8, 4, 1), 7, 'litellm-utc13-noon'),
   record(at(2026, 8, 2, 20), 20, 'yesterday-evening'),
   record(at(2026, 7, 27, 7), 26, 'week-boundary-in'),
   record(at(2026, 7, 27, 6), 28, 'week-boundary-out'),
@@ -50,17 +51,17 @@ assert.equal(snap.ranges.dayEnd, at(2026, 8, 4, 0))
 assert.equal(snap.ranges.weekStart, now - 7 * 86400000)
 assert.equal(snap.ranges.monthStart, now - 30 * 86400000)
 
-assert.equal(snap.todayPerCli.claude.total, 16) // 10 + 6
+assert.equal(snap.todayPerCli.claude.total, 16) // 10 + 6 (strictly 00:00-24:00)
 assert.equal(snap.totals.today.total, 16)
 assert.equal(snap.todayPerModel.length, 2)
 
-assert.equal(snap.weekPerCli.claude.total, 62) // 16 + 20 + 26
-assert.equal(snap.totals.week.total, 62)
+assert.equal(snap.weekPerCli.claude.total, 69) // 16 + 7 + 20 + 26
+assert.equal(snap.totals.week.total, 69)
 
-assert.equal(snap.monthPerCli.claude.total, 120) // 62 + 28 + 30
-assert.equal(snap.totals.month.total, 120)
+assert.equal(snap.monthPerCli.claude.total, 127) // 69 + 28 + 30
+assert.equal(snap.totals.month.total, 127)
 
-assert.equal(snap.perCli.claude.total, 167) // 120 + 40 + 7
+assert.equal(snap.perCli.claude.total, 167) // 127 + 40
 assert.equal(snap.totals.all.total, 167)
 
 // Advancing `now` later on the same day must invalidate snapshot memo and roll
@@ -68,8 +69,8 @@ assert.equal(snap.totals.all.total, 167)
 const nowLater = at(2026, 8, 3, 8)
 const snapLater = store.snapshot(nowLater)
 assert.equal(snapLater.totals.today.total, 16)
-assert.equal(snapLater.totals.week.total, 36) // week-boundary-in (07:00) rolled out
-assert.equal(snapLater.totals.month.total, 90) // month-boundary-in (07:00) rolled out
+assert.equal(snapLater.totals.week.total, 43) // week-boundary-in (07:00) rolled out
+assert.equal(snapLater.totals.month.total, 97) // month-boundary-in (07:00) rolled out
 assert.equal(snapLater.totals.all.total, 167)
 
 // Verify cloudOverview matches store.snapshot ranges and totals, and pro-rates
@@ -100,16 +101,16 @@ try {
   assert.equal(ov.totals.today.total, 16)
   assert.equal(ov.todayPerCli.claude.total, 16)
   assert.equal(ov.todayPerModel.length, 2)
-  assert.equal(ov.totals.week.total, 62)
-  assert.equal(ov.totals.month.total, 120)
+  assert.equal(ov.totals.week.total, 69)
+  assert.equal(ov.totals.month.total, 127)
   assert.equal(ov.totals.all.total, 167)
 
   // Mid-hour rolling cutoff: 07:30 -> half of 07:00 bucket 7d/30d ago counts.
   const nowHalf = at(2026, 8, 3, 7, 30)
   const ovHalf = db.cloudOverview('account', nowHalf)
   assert.equal(ovHalf.totals.today.total, 16)
-  assert.equal(ovHalf.totals.week.total, 49) // 16 + 20 + 26*0.5
-  assert.equal(ovHalf.totals.month.total, 105) // 16 + 20 + 26 + 28 + 30*0.5
+  assert.equal(ovHalf.totals.week.total, 56) // 16 + 7 + 20 + 26*0.5
+  assert.equal(ovHalf.totals.month.total, 112) // 16 + 7 + 20 + 26 + 28 + 30*0.5
   assert.equal(ovHalf.totals.all.total, 167)
 } finally {
   fs.rmSync(dbPath, { force: true })

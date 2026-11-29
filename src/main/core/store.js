@@ -593,8 +593,11 @@ export class Store extends EventEmitter {
       if (perCli[r.cli]) add(perCli[r.cli], r, cost)
       const dk = dayKey(r.ts)
       const isToday = r.ts >= dayStart && r.ts < dayEnd
-      const inWeek = r.ts >= weekStart && r.ts < dayEnd
-      const inMonth = r.ts >= monthStart && r.ts < dayEnd
+      // Keep week/month upper-unbounded so synthetic noon-UTC daily buckets
+      // (LiteLLM) in UTC+12..UTC+14 are not dropped when they land past local
+      // midnight, matching the prior >= weekStart / >= monthStart semantics.
+      const inWeek = r.ts >= weekStart
+      const inMonth = r.ts >= monthStart
       if (isToday && todayPerCli[r.cli]) add(todayPerCli[r.cli], r, cost)
       if (inWeek && weekPerCli[r.cli]) add(weekPerCli[r.cli], r, cost)
       if (inMonth && monthPerCli[r.cli]) add(monthPerCli[r.cli], r, cost)
