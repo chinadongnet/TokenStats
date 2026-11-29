@@ -528,11 +528,14 @@ export class Store extends EventEmitter {
   }
 
   // Build the snapshot consumed by the UI.
-  snapshot(nowMs = Date.now()) {
+  snapshot(nowMs) {
+    const explicitNow = nowMs !== undefined
+    if (!explicitNow) nowMs = Date.now()
     const tzKey = currentTzKey()
     const records = this.dedupedRecords()
     const now = new Date(nowMs)
     const todayKey = dayKey(now.getTime())
+    const nowKey = explicitNow ? `exact:${nowMs}` : `bucket:${Math.floor(nowMs / 1000)}`
     const pollerStamp = this.pollers
       .map((p) => {
         const lc = p.liveCandidate?.()
@@ -544,22 +547,22 @@ export class Store extends EventEmitter {
       this._snapshotMemo.tzKey === tzKey &&
       this._snapshotMemo.records === records &&
       this._snapshotMemo.todayKey === todayKey &&
+      this._snapshotMemo.nowKey === nowKey &&
       this._snapshotMemo.pollerStamp === pollerStamp
     ) {
       return { ...this._snapshotMemo.value, generatedAt: now.getTime() }
     }
-    // Day and week are calendar-aligned. Month is the latest 30 local calendar
-    // days (including today), so it remains a useful monthly view on the first
-    // day of a new calendar month instead of collapsing to the day view.
+    // Day covers local 00:00 -> 24:00 ([dayStart, dayEnd)); week and month are
+    // rolling 7d / 30d windows ending now; all covers all records. Matches
+    // db.cloudOverview() and tokenstat-web.
     const midnight = new Date(now)
     midnight.setHours(0, 0, 0, 0)
-    // Week starts Monday (ISO), the common convention in both UI languages.
-    const weekStartDate = new Date(midnight)
-    weekStartDate.setDate(weekStartDate.getDate() - ((midnight.getDay() + 6) % 7))
-    const weekStart = weekStartDate.getTime()
-    const monthStartDate = new Date(midnight)
-    monthStartDate.setDate(monthStartDate.getDate() - 29)
-    const monthStart = monthStartDate.getTime()
+    const nextMidnight = new Date(midnight)
+    nextMidnight.setDate(nextMidnight.getDate() + 1)
+    const dayStart = midnight.getTime()
+    const dayEnd = nextMidnight.getTime()
+    const weekStart = nowMs - 7 * 86400000
+    const monthStart = nowMs - 30 * 86400000
 
     // 5 fixed built-in CLIs + whatever LiteLLM providers are currently active,
     // so a dynamic `litellm:<id>` cli id never hits a missing blank accumulator.
@@ -589,10 +592,15 @@ export class Store extends EventEmitter {
       const cost = costFor(r)
       if (perCli[r.cli]) add(perCli[r.cli], r, cost)
       const dk = dayKey(r.ts)
-      const isToday = dk === todayKey
+      const isToday = r.ts >= dayStart && r.ts < dayEnd
+      // Keep week/month upper-unbounded so synthetic noon-UTC daily buckets
+      // (LiteLLM) in UTC+12..UTC+14 are not dropped when they land past local
+      // midnight, matching the prior >= weekStart / >= monthStart semantics.
+      const inWeek = r.ts >= weekStart
+      const inMonth = r.ts >= monthStart
       if (isToday && todayPerCli[r.cli]) add(todayPerCli[r.cli], r, cost)
-      if (r.ts >= weekStart && weekPerCli[r.cli]) add(weekPerCli[r.cli], r, cost)
-      if (r.ts >= monthStart && monthPerCli[r.cli]) add(monthPerCli[r.cli], r, cost)
+      if (inWeek && weekPerCli[r.cli]) add(weekPerCli[r.cli], r, cost)
+      if (inMonth && monthPerCli[r.cli]) add(monthPerCli[r.cli], r, cost)
 
       // Model IDs are shared across CLIs/providers. Keep source identity so
       // Cursor bootstrap rows cannot absorb AGY's use of the same Opus model.
@@ -604,11 +612,11 @@ export class Store extends EventEmitter {
         if (!todayPerModel.has(modelKey)) todayPerModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
         add(todayPerModel.get(modelKey), r, cost)
       }
-      if (r.ts >= weekStart) {
+      if (inWeek) {
         if (!weekPerModel.has(modelKey)) weekPerModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
         add(weekPerModel.get(modelKey), r, cost)
       }
-      if (r.ts >= monthStart) {
+      if (inMonth) {
         if (!monthPerModel.has(modelKey)) monthPerModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
         add(monthPerModel.get(modelKey), r, cost)
       }
@@ -675,9 +683,9 @@ export class Store extends EventEmitter {
 
     const value = {
       generatedAt: now.getTime(),
-      // Local scope boundaries, so the popup can say exactly what range a
-      // scope covers. `monthStart` is the start of the 30-day monthly view.
-      ranges: { dayStart: midnight.getTime(), weekStart, monthStart },
+      // Scope boundaries: day is local 00:00 -> 24:00 ([dayStart, dayEnd));
+      // weekStart and monthStart are rolling 7d / 30d cutoffs before now.
+      ranges: { dayStart, dayEnd, weekStart, monthStart },
       totals: {
         all: sumCli(perCli),
         today: sumCli(todayPerCli),
@@ -708,6 +716,7 @@ export class Store extends EventEmitter {
       tzKey,
       records,
       todayKey,
+      nowKey,
       pollerStamp,
       value,
     }

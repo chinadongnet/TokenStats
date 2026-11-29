@@ -164,28 +164,24 @@ const SCOPE_DIV = { day: 28, week: 4, month: 1, all: 1 }
 const scopeFee = (monthlyUsd, scope) => (Number(monthlyUsd) || 0) / (SCOPE_DIV[scope] || 1)
 const scopeLabel = (scope) => t('scope.' + scope)
 
-// "M/D - M/D" over [start, end) — end is exclusive everywhere in subscriptions.js,
-// so the last covered day is end-1ms.
 const md = (ms) => {
   const d = new Date(ms)
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
-const spanText = (start, end) => `${md(start)} - ${md(end - 1)}`
 
 // The exact global range used for the card's aggregate. Plan-specific quota and
 // billing cycles are shown separately below, and can have different anchors;
 // labeling this line with one of those cycles would misdescribe these numbers.
-const scopeSpan = (scope, ranges) => {
+const scopeSpan = (scope, ranges, nowMs) => {
   if (scope === 'day' || scope === 'all') return ''
   if (!ranges) return ''
+  const endMs = nowMs || Date.now()
   if (scope === 'week') {
     if (!ranges.weekStart) return ''
-    return spanText(ranges.weekStart, ranges.weekStart + 7 * 864e5)
+    return `${md(ranges.weekStart)} - ${md(endMs)}`
   }
-  if (!ranges.monthStart || !ranges.dayStart) return ''
-  const end = new Date(ranges.dayStart)
-  end.setDate(end.getDate() + 1)
-  return spanText(ranges.monthStart, end.getTime())
+  if (!ranges.monthStart) return ''
+  return `${md(ranges.monthStart)} - ${md(endMs)}`
 }
 
 // Above 100% the window's usage is worth more than its slice of the fee — the
@@ -388,19 +384,38 @@ export default function App() {
     }
   }, [])
 
-  // If the local calendar day rolled over while idle, refetch snapshot & stats
-  // so the Today tab and quota windows immediately reflect the new day.
+  // If the local calendar day rolled over while idle, or while viewing a
+  // rolling scope (week/month) as time advances, refetch snapshot so expired
+  // usage leaves the displayed totals even without new local file changes.
   const snapDayStart = snap?.ranges?.dayStart
+  const snapGeneratedAt = snap?.generatedAt || 0
   useEffect(() => {
-    if (snapDayStart != null && floorDay(now) !== snapDayStart) {
-      window.api.getSnapshot().then((s) => {
-        if (s) setSnap(s)
-        if (s?.deviceView) setDeviceView(s.deviceView)
+    const curNow = Math.max(now, Date.now())
+    const dayRolled = snapDayStart != null && floorDay(curNow) !== snapDayStart
+    const rollingStale =
+      (scope === 'week' || scope === 'month') &&
+      snapGeneratedAt > 0 &&
+      curNow - snapGeneratedAt >= 30000 &&
+      !document.hidden
+    if (!dayRolled && !rollingStale) return
+    let cancelled = false
+    window.api.getSnapshot().then((s) => {
+      if (cancelled) return
+      if (s) setSnap(s)
+      if (s?.deviceView) setDeviceView(s.deviceView)
+    })
+    if (dayRolled) {
+      window.api.subsResets().then((r) => {
+        if (!cancelled) setResets(r)
       })
-      window.api.subsResets().then(setResets)
-      window.api.subsStats().then((r) => setSubStats(r || []))
+      window.api.subsStats().then((r) => {
+        if (!cancelled) setSubStats(r || [])
+      })
     }
-  }, [now, snapDayStart])
+    return () => {
+      cancelled = true
+    }
+  }, [now, scope, snapDayStart, snapGeneratedAt])
 
   // Screenshot the popup itself. The menu must be gone from the frame first,
   // so give React a beat to re-render before asking main to capture.
@@ -496,8 +511,8 @@ export default function App() {
           <span>TokenStats</span>
         </div>
         <div className="hwin">
-          {/* Day/week use calendar boundaries; month is the latest 30 calendar
-              days so it does not collapse to day on the first of a month. */}
+          {/* Day covers local 00:00–24:00; week and month are rolling 7d/30d
+              windows ending now; all covers all historical data. */}
           <div className="seg">
             <button className={scope === 'day' ? 'on' : ''} title={t('app.scopeDay')} onClick={() => setScope('day')}>{t('scope.day')}</button>
             <button className={scope === 'week' ? 'on' : ''} title={t('app.scopeWeek')} onClick={() => setScope('week')}>{t('scope.week')}</button>
@@ -673,7 +688,7 @@ export default function App() {
                       ? planPaidAllTime(plan)
                       : scopeFee(plan.monthlyUsd, scope)
                   const pct = (d.cost / fee) * 100
-                  const span = scopeSpan(scope, snap.ranges)
+                  const span = scopeSpan(scope, snap.ranges, snap.generatedAt || now)
                   return (
                     <div
                       className="scoperate"
