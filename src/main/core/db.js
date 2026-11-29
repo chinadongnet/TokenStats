@@ -2212,33 +2212,12 @@ export class UsageDb {
 
   // Exact replica of tokenstat-web/src/lib/usage.js#totalsSince so the desktop
   // client's 日/周/月/全 numbers match the cloud web dashboard 100%.
-  cloudTotalsSince(fromMs, deviceId = null, owners = null) {
+  cloudTotalsSince(fromMs, deviceId = null, owners = null, toMs = null) {
     const eff = this.resolveDeviceId(deviceId)
     const HOUR_MS = 3600 * 1000
-    const queryFromHour = fromMs > 0 ? fromMs - HOUR_MS : 0
+    const hasFrom = Number.isFinite(fromMs) && fromMs > 0
+    const hasTo = Number.isFinite(toMs)
 
-    let rows
-    if (eff === 'local') {
-      rows = this.rows(
-        `SELECT 'local' AS key_id, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns
-         FROM usage_hourly WHERE hour > ?`,
-        [fromMs > 0 ? queryFromHour : -1]
-      )
-    } else if (eff === 'account') {
-      rows = this.rows(
-        `SELECT key_id, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns
-         FROM cloud_usage_hourly WHERE hour > ?`,
-        [fromMs > 0 ? queryFromHour : -1]
-      )
-    } else {
-      rows = this.rows(
-        `SELECT key_id, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns
-         FROM cloud_usage_hourly WHERE key_id = ? AND hour > ?`,
-        [eff, fromMs > 0 ? queryFromHour : -1]
-      )
-    }
-
-    const effOwners = eff === 'account' ? (owners || this.cloudServerSourceOwners()) : null
     const blankBucket = () => ({
       input: 0,
       output: 0,
@@ -2250,15 +2229,45 @@ export class UsageDb {
       turns: 0,
       count: 0,
     })
+    if (hasFrom && hasTo && toMs <= fromMs) {
+      return { fromMs, perCli: {}, perModel: [], total: blankBucket() }
+    }
+
+    const conds = []
+    const params = []
+    if (eff !== 'local' && eff !== 'account') {
+      conds.push('key_id = ?')
+      params.push(eff)
+    }
+    if (hasFrom) {
+      conds.push('hour > ?')
+      params.push(fromMs - HOUR_MS)
+    }
+    if (hasTo) {
+      conds.push('hour < ?')
+      params.push(toMs)
+    }
+    const where = conds.length ? ` WHERE ${conds.join(' AND ')}` : ''
+    const table = eff === 'local' ? 'usage_hourly' : 'cloud_usage_hourly'
+    const keyExpr = eff === 'local' ? "'local' AS key_id" : 'key_id'
+    const rows = this.rows(
+      `SELECT ${keyExpr}, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns
+       FROM ${table}${where}`,
+      params
+    )
+
+    const effOwners = eff === 'account' ? (owners || this.cloudServerSourceOwners()) : null
     const perCli = {}
     const perModel = {}
     const total = blankBucket()
 
     for (const r of rows) {
-      if (fromMs > 0 && r.hour + HOUR_MS <= fromMs) continue
+      const start = hasFrom ? Math.max(r.hour, fromMs) : r.hour
+      const end = hasTo ? Math.min(r.hour + HOUR_MS, toMs) : r.hour + HOUR_MS
+      if (end <= start) continue
       if (eff === 'account' && !keepCloudRow(r, 'account', effOwners)) continue
       const cli = eff === 'account' && effOwners?.canonicalCliFor ? effOwners.canonicalCliFor(r.key_id, r.cli) : r.cli
-      const w = fromMs > 0 && r.hour < fromMs ? (r.hour + HOUR_MS - fromMs) / HOUR_MS : 1
+      const w = (end - start) / HOUR_MS
       addWeightedBucket(total, r, w)
       addWeightedBucket((perCli[cli] ||= blankBucket()), r, w)
       const mk = `${cli}|${r.model}`
@@ -2300,22 +2309,22 @@ export class UsageDb {
     }
 
     const owners = eff === 'account' ? this.cloudServerSourceOwners() : null
-    // Day and week are local calendar-aligned; month is the latest 30 local
-    // calendar days (including today), matching store.snapshot().
+    // Day covers local 00:00 -> 24:00 ([dayStart, dayEnd)); week and month are
+    // rolling 7d / 30d windows ending now; all covers all rows. Matches
+    // store.snapshot() and tokenstat-web.
     const midnight = new Date(now)
     midnight.setHours(0, 0, 0, 0)
-    const weekStartDate = new Date(midnight)
-    weekStartDate.setDate(weekStartDate.getDate() - ((midnight.getDay() + 6) % 7))
-    const monthStartDate = new Date(midnight)
-    monthStartDate.setDate(monthStartDate.getDate() - 29)
+    const nextMidnight = new Date(midnight)
+    nextMidnight.setDate(nextMidnight.getDate() + 1)
     const ranges = {
       dayStart: midnight.getTime(),
-      weekStart: weekStartDate.getTime(),
-      monthStart: monthStartDate.getTime(),
+      dayEnd: nextMidnight.getTime(),
+      weekStart: now - 7 * 86400000,
+      monthStart: now - 30 * 86400000,
     }
-    const dayScope = this.cloudTotalsSince(ranges.dayStart, eff, owners)
-    const weekScope = this.cloudTotalsSince(ranges.weekStart, eff, owners)
-    const monthScope = this.cloudTotalsSince(ranges.monthStart, eff, owners)
+    const dayScope = this.cloudTotalsSince(ranges.dayStart, eff, owners, ranges.dayEnd)
+    const weekScope = this.cloudTotalsSince(ranges.weekStart, eff, owners, ranges.dayEnd)
+    const monthScope = this.cloudTotalsSince(ranges.monthStart, eff, owners, ranges.dayEnd)
     const allScope = this.cloudTotalsSince(0, eff, owners)
 
     const devices = this.listCloudDevices()
