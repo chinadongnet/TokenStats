@@ -456,7 +456,18 @@ export default function App() {
     }
     return m
   }, [subStats])
-  const planPaidAllTime = (plan) => {
+  const cliPaidAllTime = useMemo(() => {
+    const m = new Map()
+    for (const s of subStats) {
+      const paid = Number(s.totalPaid) || 0
+      if (!(paid > 0)) continue
+      const clis = new Set((s.bindings || []).map((b) => b?.cli).filter(Boolean))
+      for (const c of clis) m.set(c, (m.get(c) || 0) + paid)
+    }
+    return m
+  }, [subStats])
+  const planPaidAllTime = (plan, cli = null) => {
+    if (cli && cliPaidAllTime.has(cli)) return cliPaidAllTime.get(cli)
     if (!plan) return 0
     const gKey = plan.groupId || plan.id
     if (gKey && subPaidByGroup.has(gKey)) return subPaidByGroup.get(gKey)
@@ -682,10 +693,10 @@ export default function App() {
                     plan's fee for the SAME span. A plan bound to several CLIs
                     shows its full share on each of their cards — the fee is not
                     split, since there's no meaningful way to attribute it. */}
-                {plan && (scope === 'all' ? planPaidAllTime(plan) > 0 : plan.monthlyUsd > 0) && (() => {
+                {(scope === 'all' ? planPaidAllTime(plan, c) > 0 : Boolean(plan && plan.monthlyUsd > 0)) && (() => {
                   const fee =
                     scope === 'all'
-                      ? planPaidAllTime(plan)
+                      ? planPaidAllTime(plan, c)
                       : scopeFee(plan.monthlyUsd, scope)
                   const pct = (d.cost / fee) * 100
                   const span = scopeSpan(scope, snap.ranges, snap.generatedAt || now)

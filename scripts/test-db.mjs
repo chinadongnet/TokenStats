@@ -527,6 +527,168 @@ if (distinctCursorAcc.totals.all.total !== 300) {
   throw new Error(`Expected distinct Cursor accounts (100 + 200) to sum to 300, got ${distinctCursorAcc.totals.all.total}`)
 }
 
+// Verify same Cursor account across devices fills multi-day gaps and prefers
+// fuller partial boundary hours without double-counting overlapping hours.
+{
+  const { computeCycleDashboard } = await import('../src/main/core/subscriptions.js')
+  const gapNow = Date.UTC(2026, 10, 29, 8, 0, 0) // 2026-11-29 16:00+08
+  const hEarliest = Date.UTC(2026, 9, 10, 4, 0, 0) // prev cycle (Oct 7..Nov 7)
+  const hGap1 = Date.UTC(2026, 9, 25, 4, 0, 0) // prev cycle gap on dev-new
+  const hGap2 = Date.UTC(2026, 10, 15, 4, 0, 0) // cur cycle gap on dev-new
+  const hBoundary = Date.UTC(2026, 10, 23, 4, 0, 0) // partial on dev-new (400), fuller on dev-old (900)
+  const hNewest = Date.UTC(2026, 10, 28, 4, 0, 0) // only on dev-new (500)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-new',
+    devices: [
+      { id: 'dev-new', name: 'CDH-3090', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+      { id: 'dev-old', name: 'cdg-devpc', lastSyncAt: gapNow - 3 * 86400000, revoked: false, isCurrent: false },
+    ],
+    snapshots: [
+      { keyId: 'dev-new', updatedAt: gapNow, status: { cliMeta: { cursor: { accountId: 'same-cursor-user' } } } },
+      { keyId: 'dev-old', updatedAt: gapNow - 3 * 86400000, status: { cliMeta: { cursor: { accountId: 'same-cursor-user' } } } },
+    ],
+    hours: [
+      // Both devices have earliest hour (100) — must not double-count
+      { keyId: 'dev-new', hour: hEarliest, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-old', hour: hEarliest, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      // Multi-day gaps missing from dev-new, present on dev-old
+      { keyId: 'dev-old', hour: hGap1, cli: 'cursor', model: 'claude-4.5', input: 500, output: 500, total: 1000, cost: 10.0, turns: 5 },
+      { keyId: 'dev-old', hour: hGap2, cli: 'cursor', model: 'claude-4.5', input: 1000, output: 1000, total: 2000, cost: 20.0, turns: 10 },
+      // Partial boundary hour: dev-old (900) must beat dev-new (400)
+      { keyId: 'dev-new', hour: hBoundary, cli: 'cursor', model: 'claude-4.5', input: 200, output: 200, total: 400, cost: 4.0, turns: 2 },
+      { keyId: 'dev-old', hour: hBoundary, cli: 'cursor', model: 'claude-4.5', input: 450, output: 450, total: 900, cost: 9.0, turns: 4 },
+      // Latest hour only on dev-new
+      { keyId: 'dev-new', hour: hNewest, cli: 'cursor', model: 'claude-4.5', input: 250, output: 250, total: 500, cost: 5.0, turns: 3 },
+    ],
+  })
+  const gapOv = db.cloudOverview('account', gapNow)
+  // Expected: 100 (earliest) + 1000 (gap1) + 2000 (gap2) + 900 (max boundary) + 500 (newest) = 4500
+  if (gapOv.totals.all.total !== 4500) {
+    throw new Error(`Expected per-hour Cursor gap-fill total 4500, got ${gapOv.totals.all.total}`)
+  }
+  const gapRecs = db.recordsForDevice('account', [])
+  const dash = computeCycleDashboard(
+    [{ id: 'sub-cursor', name: 'Cursor Ultra', monthlyUsd: 200, startDate: '2026-10-07', active: true, bindings: [{ cli: 'cursor' }] }],
+    gapRecs,
+    gapNow
+  )
+  const plan = dash.plans[0]
+  if (!plan || plan.totalTokens !== 4500 || plan.currentCycle?.tokens !== 3400) {
+    throw new Error(
+      `Expected Cursor Ultra dashboard totalTokens=4500, currentCycle.tokens=3400 (2000+900+500), got ${JSON.stringify({
+        totalTokens: plan?.totalTokens,
+        curTokens: plan?.currentCycle?.tokens,
+      })}`
+    )
+  }
+
+  // Fresh unuploaded local Cursor refresh on current device (1200) must beat
+  // older device's cloud bucket (900) even when current device's stale cloud
+  // bucket only had 400.
+  const freshLocalRecs = [
+    {
+      ts: hBoundary,
+      hour: hBoundary,
+      cli: 'cursor',
+      model: 'claude-4.5',
+      input: 600,
+      output: 600,
+      cacheRead: 0,
+      cacheCreate: 0,
+      reasoning: 0,
+      total: 1200,
+      cost: 12.0,
+      turns: 6,
+      sessionId: 'local',
+      project: 'cursor',
+    },
+  ]
+  const freshAccRecs = db.recordsForDevice('account', freshLocalRecs).filter((r) => r.cli === 'cursor')
+  const freshTotal = freshAccRecs.reduce((s, r) => s + r.total, 0)
+  // Expected: 100 (earliest) + 1000 (gap1) + 2000 (gap2) + 1200 (fresh local > 900 cloud) + 500 (newest) = 4800
+  if (freshTotal !== 4800) {
+    throw new Error(`Expected fresh local Cursor bucket (1200) to win over older cloud (900) for total 4800, got ${freshTotal}`)
+  }
+
+  // Verify legacy misaligned Cursor rows (e.g. older UTC 12:00Z vs newer Kolkata
+  // 12:30Z) do not let the older device suppress the newer device's usage, while
+  // duplicate copies (12:00Z vs 11:30Z) still deduplicate without doubling.
+  const utcCursorHour = Date.UTC(2026, 10, 29, 12, 0, 0)
+  const istCursorHour = Date.UTC(2026, 10, 29, 11, 30, 0)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-utc',
+    devices: [
+      { id: 'dev-utc', name: 'UTC-PC', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+      { id: 'dev-ist', name: 'Kolkata-PC', lastSyncAt: gapNow - 3600000, revoked: false, isCurrent: false },
+    ],
+    snapshots: [
+      { keyId: 'dev-utc', updatedAt: gapNow, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+      { keyId: 'dev-ist', updatedAt: gapNow - 3600000, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+    ],
+    hours: [
+      { keyId: 'dev-utc', hour: utcCursorHour, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-ist', hour: istCursorHour, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+    ],
+  })
+  const tzCursorOv = db.cloudOverview('account', gapNow)
+  if (tzCursorOv.totals.all.total !== 100) {
+    throw new Error(`Expected fractional-hour TZ Cursor overlap (12:00Z vs 11:30Z) to deduplicate to 100, got ${tzCursorOv.totals.all.total}`)
+  }
+
+  // Newer Kolkata device (12:30Z, 100) must not be discarded by older UTC device (12:00Z, 2000)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-ist',
+    devices: [
+      { id: 'dev-utc', name: 'UTC-PC', lastSyncAt: gapNow - 3600000, revoked: false, isCurrent: false },
+      { id: 'dev-ist', name: 'Kolkata-PC', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+    ],
+    snapshots: [
+      { keyId: 'dev-utc', updatedAt: gapNow - 3600000, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+      { keyId: 'dev-ist', updatedAt: gapNow, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+    ],
+    hours: [
+      { keyId: 'dev-utc', hour: utcCursorHour, cli: 'cursor', model: 'claude-4.5', input: 1000, output: 1000, total: 2000, cost: 20.0, turns: 10 },
+      { keyId: 'dev-ist', hour: Date.UTC(2026, 10, 29, 12, 30, 0), cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+    ],
+  })
+  const tzNewerWinsOv = db.cloudOverview('account', gapNow)
+  if (tzNewerWinsOv.totals.all.total !== 100) {
+    throw new Error(`Expected newer misaligned device (12:30Z, 100) to win over older device (12:00Z, 2000), got ${tzNewerWinsOv.totals.all.total}`)
+  }
+
+  // Verify LiteLLM preserves authoritative empty days inside the newest device's
+  // 35-day refresh window while preserving archived days (including multi-month
+  // offline gaps) outside the refresh window from older devices.
+  const liteDayJan = Date.UTC(2026, 0, 15, 12, 0, 0) // Jan archive on dev-new
+  const liteDayJul = Date.UTC(2026, 6, 15, 12, 0, 0) // Jul archive gap only on dev-old
+  const liteDayStart = Date.UTC(2026, 10, 10, 12, 0, 0)
+  const liteDayDeleted = Date.UTC(2026, 10, 18, 12, 0, 0) // deleted on server inside 35d window
+  const liteDayLatest = Date.UTC(2026, 10, 28, 12, 0, 0)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-new',
+    devices: [
+      { id: 'dev-new', name: 'New-PC', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+      { id: 'dev-old', name: 'Old-PC', lastSyncAt: gapNow - 5 * 86400000, revoked: false, isCurrent: false },
+    ],
+    snapshots: [
+      { keyId: 'dev-new', updatedAt: gapNow, status: { cliMeta: { 'litellm:p1': { label: 'Team Proxy', baseUrl: 'https://proxy.example.com/v1' } } } },
+      { keyId: 'dev-old', updatedAt: gapNow - 5 * 86400000, status: { cliMeta: { 'litellm:p2': { label: 'Team Proxy', baseUrl: 'https://proxy.example.com/v1' } } } },
+    ],
+    hours: [
+      { keyId: 'dev-new', hour: liteDayJan, cli: 'litellm:p1', model: 'gpt-4o', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-old', hour: liteDayJul, cli: 'litellm:p2', model: 'gpt-4o', input: 250, output: 250, total: 500, cost: 5.0, turns: 5 },
+      { keyId: 'dev-old', hour: liteDayDeleted, cli: 'litellm:p2', model: 'gpt-4o', input: 400, output: 400, total: 800, cost: 8.0, turns: 4 },
+      { keyId: 'dev-new', hour: liteDayStart, cli: 'litellm:p1', model: 'gpt-4o', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-new', hour: liteDayLatest, cli: 'litellm:p1', model: 'gpt-4o', input: 150, output: 150, total: 300, cost: 3.0, turns: 3 },
+    ],
+  })
+  const liteEmptyDayOv = db.cloudOverview('account', gapNow)
+  // Expected: 100 (Jan) + 500 (Jul archived gap) + 100 (Nov 10) + 300 (Nov 28) = 1000; stale Nov 18 (800) suppressed!
+  if (liteEmptyDayOv.totals.all.total !== 1000) {
+    throw new Error(`Expected LiteLLM archived gap (700+300=1000) with Nov 18 suppressed, got ${liteEmptyDayOv.totals.all.total}`)
+  }
+}
+
 // Verify switching Cursor accounts updates cursorAccountHash, buildStatusSnapshot, and cloudServerSourceOwners
 const { buildStatusSnapshot } = await import('../src/main/core/cloudSync.js')
 const cursorRecsA = [{ cli: 'cursor', ts: nowHour, model: 'claude-4', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, turns: 1, dedupKey: 'cursor-cloud:acct-a:1' }]
@@ -857,6 +1019,18 @@ try {
     if ((subUtc[0]?.totalTokens || 0) !== 0 || (subIst[0]?.totalTokens || 0) !== 200) {
       throw new Error(`Expected subscription stats to flip from 0 (UTC) to 200 (Asia/Kolkata), got ${subUtc[0]?.totalTokens} vs ${subIst[0]?.totalTokens}`)
     }
+    // Cursor ingest under fractional-hour TZ must preserve local-day attribution
+    // (00:15 Asia/Kolkata = 18:45 UTC stays on local midnight 18:30 UTC, not 18:00 UTC).
+    const ist0015 = Date.UTC(2026, 10, 28, 18, 45, 0)
+    const istMidnight = Date.UTC(2026, 10, 28, 18, 30, 0)
+    db.ingest([
+      { cli: 'cursor', ts: ist0015, model: 'claude-4.5', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, cost: 1.0, turns: 1 },
+    ])
+    const istTodayRows = db.hourlySince(istMidnight).filter((r) => r.cli === 'cursor')
+    if (istTodayRows.length !== 1 || istTodayRows[0].hour !== istMidnight) {
+      throw new Error(`Expected 00:15 IST Cursor row to stay on local day midnight 18:30Z, got ${JSON.stringify(istTodayRows)}`)
+    }
+    db.ingest([])
   } finally {
     if (prevTz === undefined) delete process.env.TZ
     else process.env.TZ = prevTz
