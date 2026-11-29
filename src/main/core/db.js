@@ -469,7 +469,7 @@ export class UsageDb {
     const buckets = new Map() // key: hour|cli|model
     const rootBuckets = new Map() // key: hour|cli|root|model
     for (const r of records) {
-      const hour = floorHourLocal(r.ts)
+      const hour = hourBucketFor(r.cli, r.ts)
       const cost = r.cost != null ? r.cost : costFor(r)
       const turns = r.turns || 1
       const key = hour + '|' + r.cli + '|' + r.model
@@ -1732,12 +1732,16 @@ export class UsageDb {
     const owners = new Map()
     const canonicalCliByIdentity = new Map()
 
-    // Cursor ownership: group competing devices' [hour, hour + 1h) intervals into
-    // strictly-overlapping connected components. Whole-hour TZ devices get exact
-    // 1-hour bucket ownership (filling multi-day gaps and partial boundary hours
-    // via highest total, tie-breaking by newer sync), while fractional-hour TZ
-    // devices (e.g. 11:30 UTC vs 12:00 UTC) overlap into one component so only
-    // one copy survives deduplication.
+    // Cursor ownership:
+    // - Modern clients normalize Cursor hourly buckets to UTC-hour boundaries
+    //   (`hourBucketFor('cursor', ts)`). When all devices sharing an account
+    //   have aligned hour boundaries (same `hour % 3600000`), use exact 1-hour
+    //   bucket ownership where the highest-total device wins (tie-breaking by
+    //   newer sync) — filling multi-day gaps and partial boundary hours cleanly.
+    // - If legacy un-updated devices have misaligned sub-hour boundaries (e.g.
+    //   11:30 UTC vs 12:00 UTC), fall back to newest-synced device UTC-day span
+    //   ownership so duplicate offset copies collapse without letting an older
+    //   device suppress newly fetched usage on the newest device.
     const cursorEntriesByIdentity = new Map()
     for (const r of cursorRows) {
       const idKey = identityFor(r.key_id, r.cli)
@@ -1763,47 +1767,58 @@ export class UsageDb {
     }
 
     const cursorOwnersByIdentity = new Map()
+    const cursorFallbackSegmentsByIdentity = new Map()
     for (const [idKey, entries] of cursorEntriesByIdentity.entries()) {
-      entries.sort((a, b) => a.hour - b.hour || b.synced - a.synced)
-      const winners = new Map()
-      let compEnd = -Infinity
-      let devTotals = new Map()
-      let compHours = new Set()
-      const flush = () => {
-        if (!compHours.size) return
-        let bestKey = null
-        let bestTotal = -1
-        let bestSynced = -1
-        for (const [k, info] of devTotals.entries()) {
-          if (info.total > bestTotal || (info.total === bestTotal && info.synced > bestSynced)) {
-            bestKey = k
-            bestTotal = info.total
-            bestSynced = info.synced
+      const alignments = new Set(entries.map((e) => ((e.hour % 3600000) + 3600000) % 3600000))
+      if (alignments.size <= 1) {
+        const byHour = new Map()
+        for (const e of entries) {
+          let byDev = byHour.get(e.hour)
+          if (!byDev) {
+            byDev = new Map()
+            byHour.set(e.hour, byDev)
+          }
+          const prev = byDev.get(e.keyId)
+          if (!prev) {
+            byDev.set(e.keyId, { total: e.total, synced: e.synced })
+          } else {
+            prev.total += e.total
+            if (e.synced > prev.synced) prev.synced = e.synced
           }
         }
-        if (bestKey) {
-          for (const h of compHours) winners.set(h, bestKey)
+        const winners = new Map()
+        for (const [hour, byDev] of byHour.entries()) {
+          let bestKey = null
+          let bestTotal = -1
+          let bestSynced = -1
+          for (const [k, info] of byDev.entries()) {
+            if (info.total > bestTotal || (info.total === bestTotal && info.synced > bestSynced)) {
+              bestKey = k
+              bestTotal = info.total
+              bestSynced = info.synced
+            }
+          }
+          if (bestKey) winners.set(hour, bestKey)
         }
-        devTotals = new Map()
-        compHours = new Set()
+        cursorOwnersByIdentity.set(idKey, winners)
+      } else {
+        // Legacy misaligned sub-hour offsets: newest-synced device owns its
+        // covered UTC-day span [minBucket, maxBucket].
+        const byDev = new Map()
+        for (const e of entries) {
+          const day = serverSourceBucketMs(e.hour)
+          const prev = byDev.get(e.keyId)
+          if (!prev) {
+            byDev.set(e.keyId, { keyId: e.keyId, minBucket: day, maxBucket: day, synced: e.synced })
+          } else {
+            if (day < prev.minBucket) prev.minBucket = day
+            if (day > prev.maxBucket) prev.maxBucket = day
+            if (e.synced > prev.synced) prev.synced = e.synced
+          }
+        }
+        const segs = [...byDev.values()].sort((a, b) => b.synced - a.synced)
+        cursorFallbackSegmentsByIdentity.set(idKey, segs)
       }
-      for (const e of entries) {
-        if (compHours.size && e.hour >= compEnd) {
-          flush()
-          compEnd = -Infinity
-        }
-        compEnd = Math.max(compEnd, e.hour + 3600000)
-        compHours.add(e.hour)
-        const prev = devTotals.get(e.keyId)
-        if (!prev) {
-          devTotals.set(e.keyId, { total: e.total, synced: e.synced })
-        } else {
-          prev.total += e.total
-          if (e.synced > prev.synced) prev.synced = e.synced
-        }
-      }
-      flush()
-      cursorOwnersByIdentity.set(idKey, winners)
     }
 
     // LiteLLM ownership: parsers/litellm.js replaces its contiguous 35-day proxy
@@ -1855,6 +1870,13 @@ export class UsageDb {
       if (idKey.startsWith('cursor:')) {
         const winners = cursorOwnersByIdentity.get(idKey)
         if (winners && winners.has(Number(hour))) return winners.get(Number(hour))
+        const fbSegs = cursorFallbackSegmentsByIdentity.get(idKey)
+        if (fbSegs && fbSegs.length) {
+          const bucket = serverSourceBucketMs(hour)
+          for (const s of fbSegs) {
+            if (bucket >= s.minBucket && bucket <= s.maxBucket) return s.keyId
+          }
+        }
         return owners.get(idKey) || null
       }
       const segs = litellmSegmentsByIdentity.get(idKey)
@@ -2109,7 +2131,7 @@ export class UsageDb {
 
     if (curDev?.id && eff === curDev.id) {
       if (!local.length) return cacheAndReturn(this.cloudFilteredRows(eff).map((r) => toCloudRec(r)))
-      const coveredHours = new Set(local.map((r) => `${floorHourLocal(r.ts)}|${r.cli}|${r.model}`))
+      const coveredHours = new Set(local.map((r) => `${hourBucketFor(r.cli, r.ts)}|${r.cli}|${r.model}`))
       const extraCloud = this.cloudFilteredRows(eff)
         .filter((r) => !coveredHours.has(`${r.hour}|${r.cli}|${r.model}`))
         .map((r) => toCloudRec(r))
@@ -2150,7 +2172,7 @@ export class UsageDb {
       const localCoveredServerDevIds = new Set()
       const localCoveredCurDevHours = new Set()
       for (const r of local) {
-        const rHour = floorHourLocal(r.ts)
+        const rHour = hourBucketFor(r.cli, r.ts)
         if (!isServerSourceCli(r.cli)) {
           keptLocal.push(r)
           localCoveredCurDevHours.add(`${rHour}|${r.cli}|${r.model}`)
@@ -2662,6 +2684,11 @@ export function floorHourLocal(ts) {
   if (_floorHourCache.size > 50000) _floorHourCache.clear()
   _floorHourCache.set(q, h)
   return h
+}
+
+function hourBucketFor(cli, ts) {
+  if (cli === 'cursor') return Math.floor(ts / 3600000) * 3600000
+  return floorHourLocal(ts)
 }
 
 export function floorDayLocal(ts) {

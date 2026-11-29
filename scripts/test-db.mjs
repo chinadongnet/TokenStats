@@ -582,7 +582,31 @@ if (distinctCursorAcc.totals.all.total !== 300) {
     )
   }
 
-  // Verify Cursor deduplication across fractional-hour TZ offsets (12:00 UTC vs 11:30 UTC in Asia/Kolkata)
+  // Verify Cursor ingest normalizes hourly buckets to UTC-hour boundaries even
+  // under fractional-hour TZs (Asia/Kolkata), so 12:15Z and 13:15Z never create
+  // misaligned overlapping intervals across devices.
+  const prevCursorTz = process.env.TZ
+  try {
+    process.env.TZ = 'Asia/Kolkata'
+    const ev1215 = Date.UTC(2026, 10, 29, 12, 15, 0)
+    const ev1315 = Date.UTC(2026, 10, 29, 13, 15, 0)
+    db.ingest([
+      { cli: 'cursor', ts: ev1215, model: 'claude-4.5', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, cost: 1.0, turns: 1 },
+      { cli: 'cursor', ts: ev1315, model: 'claude-4.5', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, cost: 1.0, turns: 1 },
+    ])
+    const normRows = db.hourlySince(0).filter((r) => r.cli === 'cursor')
+    if (normRows.length !== 2 || normRows[0].hour !== Date.UTC(2026, 10, 29, 12, 0, 0) || normRows[1].hour !== Date.UTC(2026, 10, 29, 13, 0, 0)) {
+      throw new Error(`Expected Cursor ingest in Asia/Kolkata to align to UTC hours 12:00Z & 13:00Z, got ${JSON.stringify(normRows)}`)
+    }
+    db.ingest([])
+  } finally {
+    if (prevCursorTz === undefined) delete process.env.TZ
+    else process.env.TZ = prevCursorTz
+  }
+
+  // Verify legacy misaligned Cursor rows (e.g. older UTC 12:00Z vs newer Kolkata
+  // 12:30Z) do not let the older device suppress the newer device's usage, while
+  // duplicate copies (12:00Z vs 11:30Z) still deduplicate without doubling.
   const utcCursorHour = Date.UTC(2026, 10, 29, 12, 0, 0)
   const istCursorHour = Date.UTC(2026, 10, 29, 11, 30, 0)
   db.saveCloudAccountSync({
@@ -603,6 +627,27 @@ if (distinctCursorAcc.totals.all.total !== 300) {
   const tzCursorOv = db.cloudOverview('account', gapNow)
   if (tzCursorOv.totals.all.total !== 100) {
     throw new Error(`Expected fractional-hour TZ Cursor overlap (12:00Z vs 11:30Z) to deduplicate to 100, got ${tzCursorOv.totals.all.total}`)
+  }
+
+  // Newer Kolkata device (12:30Z, 100) must not be discarded by older UTC device (12:00Z, 2000)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-ist',
+    devices: [
+      { id: 'dev-utc', name: 'UTC-PC', lastSyncAt: gapNow - 3600000, revoked: false, isCurrent: false },
+      { id: 'dev-ist', name: 'Kolkata-PC', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+    ],
+    snapshots: [
+      { keyId: 'dev-utc', updatedAt: gapNow - 3600000, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+      { keyId: 'dev-ist', updatedAt: gapNow, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+    ],
+    hours: [
+      { keyId: 'dev-utc', hour: utcCursorHour, cli: 'cursor', model: 'claude-4.5', input: 1000, output: 1000, total: 2000, cost: 20.0, turns: 10 },
+      { keyId: 'dev-ist', hour: Date.UTC(2026, 10, 29, 12, 30, 0), cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+    ],
+  })
+  const tzNewerWinsOv = db.cloudOverview('account', gapNow)
+  if (tzNewerWinsOv.totals.all.total !== 100) {
+    throw new Error(`Expected newer misaligned device (12:30Z, 100) to win over older device (12:00Z, 2000), got ${tzNewerWinsOv.totals.all.total}`)
   }
 
   // Verify LiteLLM preserves authoritative empty days inside the newest device's
