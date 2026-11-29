@@ -581,6 +581,58 @@ if (distinctCursorAcc.totals.all.total !== 300) {
       })}`
     )
   }
+
+  // Verify Cursor deduplication across fractional-hour TZ offsets (12:00 UTC vs 11:30 UTC in Asia/Kolkata)
+  const utcCursorHour = Date.UTC(2026, 10, 29, 12, 0, 0)
+  const istCursorHour = Date.UTC(2026, 10, 29, 11, 30, 0)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-utc',
+    devices: [
+      { id: 'dev-utc', name: 'UTC-PC', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+      { id: 'dev-ist', name: 'Kolkata-PC', lastSyncAt: gapNow - 3600000, revoked: false, isCurrent: false },
+    ],
+    snapshots: [
+      { keyId: 'dev-utc', updatedAt: gapNow, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+      { keyId: 'dev-ist', updatedAt: gapNow - 3600000, status: { cliMeta: { cursor: { accountId: 'same-cursor-tz' } } } },
+    ],
+    hours: [
+      { keyId: 'dev-utc', hour: utcCursorHour, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-ist', hour: istCursorHour, cli: 'cursor', model: 'claude-4.5', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+    ],
+  })
+  const tzCursorOv = db.cloudOverview('account', gapNow)
+  if (tzCursorOv.totals.all.total !== 100) {
+    throw new Error(`Expected fractional-hour TZ Cursor overlap (12:00Z vs 11:30Z) to deduplicate to 100, got ${tzCursorOv.totals.all.total}`)
+  }
+
+  // Verify LiteLLM preserves authoritative empty days inside the newest device's
+  // covered span while keeping archived days outside that span from older devices.
+  const liteDayArchived = Date.UTC(2026, 9, 1, 12, 0, 0) // >35d archived on dev-old
+  const liteDayStart = Date.UTC(2026, 10, 10, 12, 0, 0)
+  const liteDayDeleted = Date.UTC(2026, 10, 18, 12, 0, 0) // deleted on server -> absent on dev-new, stale on dev-old
+  const liteDayLatest = Date.UTC(2026, 10, 28, 12, 0, 0)
+  db.saveCloudAccountSync({
+    currentKeyId: 'dev-new',
+    devices: [
+      { id: 'dev-new', name: 'New-PC', lastSyncAt: gapNow, revoked: false, isCurrent: true },
+      { id: 'dev-old', name: 'Old-PC', lastSyncAt: gapNow - 5 * 86400000, revoked: false, isCurrent: false },
+    ],
+    snapshots: [
+      { keyId: 'dev-new', updatedAt: gapNow, status: { cliMeta: { 'litellm:p1': { label: 'Team Proxy', baseUrl: 'https://proxy.example.com/v1' } } } },
+      { keyId: 'dev-old', updatedAt: gapNow - 5 * 86400000, status: { cliMeta: { 'litellm:p2': { label: 'Team Proxy', baseUrl: 'https://proxy.example.com/v1' } } } },
+    ],
+    hours: [
+      { keyId: 'dev-old', hour: liteDayArchived, cli: 'litellm:p2', model: 'gpt-4o', input: 100, output: 100, total: 200, cost: 2.0, turns: 2 },
+      { keyId: 'dev-old', hour: liteDayDeleted, cli: 'litellm:p2', model: 'gpt-4o', input: 400, output: 400, total: 800, cost: 8.0, turns: 4 },
+      { keyId: 'dev-new', hour: liteDayStart, cli: 'litellm:p1', model: 'gpt-4o', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-new', hour: liteDayLatest, cli: 'litellm:p1', model: 'gpt-4o', input: 150, output: 150, total: 300, cost: 3.0, turns: 3 },
+    ],
+  })
+  const liteEmptyDayOv = db.cloudOverview('account', gapNow)
+  // Expected: 200 (archived Oct 1) + 100 (Nov 10) + 300 (Nov 28) = 600; stale Nov 18 (800) must stay suppressed!
+  if (liteEmptyDayOv.totals.all.total !== 600) {
+    throw new Error(`Expected LiteLLM authoritative empty day (Nov 18) to stay suppressed (total 600), got ${liteEmptyDayOv.totals.all.total}`)
+  }
 }
 
 // Verify switching Cursor accounts updates cursorAccountHash, buildStatusSnapshot, and cloudServerSourceOwners

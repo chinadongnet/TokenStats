@@ -1667,16 +1667,25 @@ export class UsageDb {
       }
     }
 
-    const rows = this.rows(
-      `SELECT h.cli, h.key_id,
-              CASE WHEN h.cli = 'cursor' THEN (h.hour / 3600000) * 3600000
-                   ELSE (h.hour / 86400000) * 86400000 END AS bucket,
-              SUM(h.total) AS bucket_total,
+    const cursorRows = this.rows(
+      `SELECT h.cli, h.key_id, h.hour,
+              SUM(h.total) AS hour_total,
               COALESCE(d.last_sync_at, 0) AS synced
        FROM cloud_usage_hourly h
        JOIN cloud_devices d ON d.id = h.key_id
-       WHERE d.revoked = 0 AND (h.cli = 'cursor' OR h.cli LIKE 'litellm:%')
-       GROUP BY h.cli, h.key_id, bucket
+       WHERE d.revoked = 0 AND h.cli = 'cursor'
+       GROUP BY h.cli, h.key_id, h.hour
+       ORDER BY synced DESC, h.hour ASC`
+    )
+    const litellmRows = this.rows(
+      `SELECT h.cli, h.key_id,
+              MIN(h.hour) AS min_hour,
+              MAX(h.hour) AS max_hour,
+              COALESCE(d.last_sync_at, 0) AS synced
+       FROM cloud_usage_hourly h
+       JOIN cloud_devices d ON d.id = h.key_id
+       WHERE d.revoked = 0 AND h.cli LIKE 'litellm:%'
+       GROUP BY h.cli, h.key_id
        ORDER BY synced DESC, h.cli ASC`
     )
 
@@ -1722,17 +1731,90 @@ export class UsageDb {
 
     const owners = new Map()
     const canonicalCliByIdentity = new Map()
-    // Per-identity, per-bucket competing devices:
-    // - cursor: 1-hour buckets (events are immutable/append-only; higher total
-    //   wins partial boundary hours, tie-breaking by newer sync, and devices
-    //   with data fill multi-day gaps left by the newest-synced device).
-    // - litellm:*: 1-UTC-day buckets (matches fractional-hour TZ offsets like
-    //   11:30 UTC vs 12:00 UTC; newer sync wins within a day so hidden/renamed
-    //   models on the active device take precedence, while older devices still
-    //   preserve archived days outside the 35-day API window).
-    const bucketCandidates = new Map() // idKey -> Map<bucketMs, Map<keyId, { total, synced }>>
-    for (const r of rows) {
-      if (!isServerSourceCli(r.cli)) continue
+
+    // Cursor ownership: group competing devices' [hour, hour + 1h) intervals into
+    // strictly-overlapping connected components. Whole-hour TZ devices get exact
+    // 1-hour bucket ownership (filling multi-day gaps and partial boundary hours
+    // via highest total, tie-breaking by newer sync), while fractional-hour TZ
+    // devices (e.g. 11:30 UTC vs 12:00 UTC) overlap into one component so only
+    // one copy survives deduplication.
+    const cursorEntriesByIdentity = new Map()
+    for (const r of cursorRows) {
+      const idKey = identityFor(r.key_id, r.cli)
+      recordIdentityCli(idKey, r.cli)
+      if (!owners.has(idKey)) {
+        owners.set(idKey, r.key_id)
+        canonicalCliByIdentity.set(idKey, r.cli)
+      }
+      if (!owners.has(r.cli)) {
+        owners.set(r.cli, owners.get(idKey))
+      }
+      let list = cursorEntriesByIdentity.get(idKey)
+      if (!list) {
+        list = []
+        cursorEntriesByIdentity.set(idKey, list)
+      }
+      list.push({
+        keyId: r.key_id,
+        hour: Number(r.hour),
+        total: Number(r.hour_total) || 0,
+        synced: Number(r.synced) || 0,
+      })
+    }
+
+    const cursorOwnersByIdentity = new Map()
+    for (const [idKey, entries] of cursorEntriesByIdentity.entries()) {
+      entries.sort((a, b) => a.hour - b.hour || b.synced - a.synced)
+      const winners = new Map()
+      let compEnd = -Infinity
+      let devTotals = new Map()
+      let compHours = new Set()
+      const flush = () => {
+        if (!compHours.size) return
+        let bestKey = null
+        let bestTotal = -1
+        let bestSynced = -1
+        for (const [k, info] of devTotals.entries()) {
+          if (info.total > bestTotal || (info.total === bestTotal && info.synced > bestSynced)) {
+            bestKey = k
+            bestTotal = info.total
+            bestSynced = info.synced
+          }
+        }
+        if (bestKey) {
+          for (const h of compHours) winners.set(h, bestKey)
+        }
+        devTotals = new Map()
+        compHours = new Set()
+      }
+      for (const e of entries) {
+        if (compHours.size && e.hour >= compEnd) {
+          flush()
+          compEnd = -Infinity
+        }
+        compEnd = Math.max(compEnd, e.hour + 3600000)
+        compHours.add(e.hour)
+        const prev = devTotals.get(e.keyId)
+        if (!prev) {
+          devTotals.set(e.keyId, { total: e.total, synced: e.synced })
+        } else {
+          prev.total += e.total
+          if (e.synced > prev.synced) prev.synced = e.synced
+        }
+      }
+      flush()
+      cursorOwnersByIdentity.set(idKey, winners)
+    }
+
+    // LiteLLM ownership: parsers/litellm.js replaces its contiguous 35-day proxy
+    // window wholesale, so the newest-synced device is authoritative across its
+    // covered UTC-day span [minBucket, maxBucket] (suppressing server-deleted or
+    // hidden days inside that window), while older devices preserve archived days
+    // strictly outside the newer device's covered span.
+    const litellmSegmentsByIdentity = new Map()
+    const REAL_EPOCH_MIN_MS = 946684800000 // 2000-01-01 UTC
+    const LITELLM_WINDOW_MS = 34 * 86400000
+    for (const r of litellmRows) {
       const idKey = identityFor(r.key_id, r.cli)
       recordIdentityCli(idKey, r.cli)
       if (!owners.has(idKey)) {
@@ -1742,59 +1824,45 @@ export class UsageDb {
       if (!owners.has(r.cli)) {
         owners.set(r.cli, owners.get(idKey))
       }
-      let byBucket = bucketCandidates.get(idKey)
-      if (!byBucket) {
-        byBucket = new Map()
-        bucketCandidates.set(idKey, byBucket)
+      let segs = litellmSegmentsByIdentity.get(idKey)
+      if (!segs) {
+        segs = []
+        litellmSegmentsByIdentity.set(idKey, segs)
       }
-      const bucket = Number(r.bucket)
-      let byDev = byBucket.get(bucket)
-      if (!byDev) {
-        byDev = new Map()
-        byBucket.set(bucket, byDev)
-      }
-      const prev = byDev.get(r.key_id)
-      const total = Number(r.bucket_total) || 0
+      const rawMin = serverSourceBucketMs(r.min_hour)
+      const rawMax = serverSourceBucketMs(r.max_hour)
       const synced = Number(r.synced) || 0
-      if (!prev) {
-        byDev.set(r.key_id, { total, synced })
-      } else {
-        prev.total += total
-        if (synced > prev.synced) prev.synced = synced
-      }
-    }
-
-    const bucketOwnersByIdentity = new Map()
-    for (const [idKey, byBucket] of bucketCandidates.entries()) {
-      const isCursor = idKey.startsWith('cursor:')
-      const winners = new Map()
-      for (const [bucket, byDev] of byBucket.entries()) {
-        let bestKey = null
-        let bestTotal = -1
-        let bestSynced = -1
-        for (const [keyId, info] of byDev.entries()) {
-          const better = isCursor
-            ? info.total > bestTotal || (info.total === bestTotal && info.synced > bestSynced)
-            : info.synced > bestSynced || (info.synced === bestSynced && info.total > bestTotal)
-          if (better) {
-            bestKey = keyId
-            bestTotal = info.total
-            bestSynced = info.synced
-          }
+      let minBucket = rawMin
+      let maxBucket = rawMax
+      if (synced >= REAL_EPOCH_MIN_MS) {
+        const syncDay = serverSourceBucketMs(synced)
+        if (syncDay >= rawMax - 7 * 86400000) {
+          minBucket = Math.min(rawMin, syncDay - LITELLM_WINDOW_MS)
+          maxBucket = Math.max(rawMax, syncDay)
         }
-        if (bestKey) winners.set(bucket, bestKey)
       }
-      bucketOwnersByIdentity.set(idKey, winners)
+      const existing = segs.find((s) => s.keyId === r.key_id)
+      if (existing) {
+        existing.minBucket = Math.min(existing.minBucket, minBucket)
+        existing.maxBucket = Math.max(existing.maxBucket, maxBucket)
+      } else {
+        segs.push({ keyId: r.key_id, minBucket, maxBucket })
+      }
     }
 
     owners.identityFor = identityFor
     owners.ownerForHour = (idKey, hour) => {
-      const winners = bucketOwnersByIdentity.get(idKey)
-      if (winners && winners.size) {
-        const b = idKey.startsWith('cursor:')
-          ? Math.floor(Number(hour) / 3600000) * 3600000
-          : serverSourceBucketMs(hour)
-        if (winners.has(b)) return winners.get(b)
+      if (idKey.startsWith('cursor:')) {
+        const winners = cursorOwnersByIdentity.get(idKey)
+        if (winners && winners.has(Number(hour))) return winners.get(Number(hour))
+        return owners.get(idKey) || null
+      }
+      const segs = litellmSegmentsByIdentity.get(idKey)
+      if (segs && segs.length) {
+        const bucket = serverSourceBucketMs(hour)
+        for (const s of segs) {
+          if (bucket >= s.minBucket && bucket <= s.maxBucket) return s.keyId
+        }
       }
       return owners.get(idKey) || null
     }
