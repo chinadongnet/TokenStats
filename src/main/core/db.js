@@ -469,7 +469,7 @@ export class UsageDb {
     const buckets = new Map() // key: hour|cli|model
     const rootBuckets = new Map() // key: hour|cli|root|model
     for (const r of records) {
-      const hour = hourBucketFor(r.cli, r.ts)
+      const hour = floorHourLocal(r.ts)
       const cost = r.cost != null ? r.cost : costFor(r)
       const turns = r.turns || 1
       const key = hour + '|' + r.cli + '|' + r.model
@@ -1679,13 +1679,13 @@ export class UsageDb {
     )
     const litellmRows = this.rows(
       `SELECT h.cli, h.key_id,
-              MIN(h.hour) AS min_hour,
-              MAX(h.hour) AS max_hour,
+              (h.hour / 86400000) * 86400000 AS day_bucket,
+              SUM(h.total) AS day_total,
               COALESCE(d.last_sync_at, 0) AS synced
        FROM cloud_usage_hourly h
        JOIN cloud_devices d ON d.id = h.key_id
        WHERE d.revoked = 0 AND h.cli LIKE 'litellm:%'
-       GROUP BY h.cli, h.key_id
+       GROUP BY h.cli, h.key_id, day_bucket
        ORDER BY synced DESC, h.cli ASC`
     )
 
@@ -1733,13 +1733,13 @@ export class UsageDb {
     const canonicalCliByIdentity = new Map()
 
     // Cursor ownership:
-    // - Modern clients normalize Cursor hourly buckets to UTC-hour boundaries
-    //   (`hourBucketFor('cursor', ts)`). When all devices sharing an account
-    //   have aligned hour boundaries (same `hour % 3600000`), use exact 1-hour
-    //   bucket ownership where the highest-total device wins (tie-breaking by
-    //   newer sync) — filling multi-day gaps and partial boundary hours cleanly.
-    // - If legacy un-updated devices have misaligned sub-hour boundaries (e.g.
-    //   11:30 UTC vs 12:00 UTC), fall back to newest-synced device UTC-day span
+    // - When all devices sharing a Cursor account have aligned hourly bucket
+    //   boundaries (same `hour % 3600000`, true for all whole-hour TZs and any
+    //   same-offset pair), use exact 1-hour bucket ownership where the highest-
+    //   total device wins (tie-breaking by newer sync) — filling multi-day gaps
+    //   and partial boundary hours cleanly without touching local-day buckets.
+    // - When devices have misaligned sub-hour offsets (e.g. UTC 12:00 vs
+    //   Asia/Kolkata 11:30), fall back to newest-synced device UTC-day span
     //   ownership so duplicate offset copies collapse without letting an older
     //   device suppress newly fetched usage on the newest device.
     const cursorEntriesByIdentity = new Map()
@@ -1802,17 +1802,19 @@ export class UsageDb {
         }
         cursorOwnersByIdentity.set(idKey, winners)
       } else {
-        // Legacy misaligned sub-hour offsets: newest-synced device owns its
-        // covered UTC-day span [minBucket, maxBucket].
+        // Misaligned sub-hour offsets: newest-synced device owns its covered
+        // UTC-day span [minBucket, maxBucket] (covering both start and end of
+        // each local hour so cross-midnight half-hour buckets don't leak).
         const byDev = new Map()
         for (const e of entries) {
-          const day = serverSourceBucketMs(e.hour)
+          const dayStart = serverSourceBucketMs(e.hour)
+          const dayEnd = serverSourceBucketMs(e.hour + 3599999)
           const prev = byDev.get(e.keyId)
           if (!prev) {
-            byDev.set(e.keyId, { keyId: e.keyId, minBucket: day, maxBucket: day, synced: e.synced })
+            byDev.set(e.keyId, { keyId: e.keyId, minBucket: dayStart, maxBucket: dayEnd, synced: e.synced })
           } else {
-            if (day < prev.minBucket) prev.minBucket = day
-            if (day > prev.maxBucket) prev.maxBucket = day
+            if (dayStart < prev.minBucket) prev.minBucket = dayStart
+            if (dayEnd > prev.maxBucket) prev.maxBucket = dayEnd
             if (e.synced > prev.synced) prev.synced = e.synced
           }
         }
@@ -1821,14 +1823,15 @@ export class UsageDb {
       }
     }
 
-    // LiteLLM ownership: parsers/litellm.js replaces its contiguous 35-day proxy
-    // window wholesale, so the newest-synced device is authoritative across its
-    // covered UTC-day span [minBucket, maxBucket] (suppressing server-deleted or
-    // hidden days inside that window), while older devices preserve archived days
-    // strictly outside the newer device's covered span.
-    const litellmSegmentsByIdentity = new Map()
-    const REAL_EPOCH_MIN_MS = 946684800000 // 2000-01-01 UTC
-    const LITELLM_WINDOW_MS = 34 * 86400000
+    // LiteLLM ownership:
+    // - Inside each device's 35-day proxy refresh window (`[refreshStart, refreshEnd]`),
+    //   the newest-synced device is authoritative (suppressing server-deleted or
+    //   hidden days inside the fetched window).
+    // - Outside all refresh windows (older archived history), use per-UTC-day
+    //   ownership so multi-month offline gaps are filled from whichever device
+    //   retained that archived day without double-counting overlapping days.
+    const litellmDevMetaByIdentity = new Map() // idKey -> Map<keyId, { maxDay, synced }>
+    const litellmDayCandidatesByIdentity = new Map() // idKey -> Map<dayBucket, Map<keyId, { total, synced }>>
     for (const r of litellmRows) {
       const idKey = identityFor(r.key_id, r.cli)
       recordIdentityCli(idKey, r.cli)
@@ -1839,30 +1842,79 @@ export class UsageDb {
       if (!owners.has(r.cli)) {
         owners.set(r.cli, owners.get(idKey))
       }
-      let segs = litellmSegmentsByIdentity.get(idKey)
-      if (!segs) {
-        segs = []
-        litellmSegmentsByIdentity.set(idKey, segs)
-      }
-      const rawMin = serverSourceBucketMs(r.min_hour)
-      const rawMax = serverSourceBucketMs(r.max_hour)
+      const dayBucket = Number(r.day_bucket)
+      const total = Number(r.day_total) || 0
       const synced = Number(r.synced) || 0
-      let minBucket = rawMin
-      let maxBucket = rawMax
-      if (synced >= REAL_EPOCH_MIN_MS) {
-        const syncDay = serverSourceBucketMs(synced)
-        if (syncDay >= rawMax - 7 * 86400000) {
-          minBucket = Math.min(rawMin, syncDay - LITELLM_WINDOW_MS)
-          maxBucket = Math.max(rawMax, syncDay)
-        }
+
+      let devMap = litellmDevMetaByIdentity.get(idKey)
+      if (!devMap) {
+        devMap = new Map()
+        litellmDevMetaByIdentity.set(idKey, devMap)
       }
-      const existing = segs.find((s) => s.keyId === r.key_id)
-      if (existing) {
-        existing.minBucket = Math.min(existing.minBucket, minBucket)
-        existing.maxBucket = Math.max(existing.maxBucket, maxBucket)
+      const prevDev = devMap.get(r.key_id)
+      if (!prevDev) {
+        devMap.set(r.key_id, { keyId: r.key_id, maxDay: dayBucket, synced })
       } else {
-        segs.push({ keyId: r.key_id, minBucket, maxBucket })
+        if (dayBucket > prevDev.maxDay) prevDev.maxDay = dayBucket
+        if (synced > prevDev.synced) prevDev.synced = synced
       }
+
+      let byDay = litellmDayCandidatesByIdentity.get(idKey)
+      if (!byDay) {
+        byDay = new Map()
+        litellmDayCandidatesByIdentity.set(idKey, byDay)
+      }
+      let byDev = byDay.get(dayBucket)
+      if (!byDev) {
+        byDev = new Map()
+        byDay.set(dayBucket, byDev)
+      }
+      const prevDay = byDev.get(r.key_id)
+      if (!prevDay) {
+        byDev.set(r.key_id, { total, synced })
+      } else {
+        prevDay.total += total
+        if (synced > prevDay.synced) prevDay.synced = synced
+      }
+    }
+
+    const REAL_EPOCH_MIN_MS = 946684800000 // 2000-01-01 UTC
+    const LITELLM_WINDOW_MS = 34 * 86400000
+    const litellmRefreshWindowsByIdentity = new Map()
+    for (const [idKey, devMap] of litellmDevMetaByIdentity.entries()) {
+      const devs = [...devMap.values()].sort((a, b) => b.synced - a.synced)
+      const wins = devs.map((d) => {
+        let refreshEnd = d.maxDay
+        let refreshStart = d.maxDay - LITELLM_WINDOW_MS
+        if (d.synced >= REAL_EPOCH_MIN_MS) {
+          const syncDay = serverSourceBucketMs(d.synced)
+          if (syncDay >= d.maxDay - 7 * 86400000) {
+            refreshEnd = Math.max(d.maxDay, syncDay)
+            refreshStart = syncDay - LITELLM_WINDOW_MS
+          }
+        }
+        return { keyId: d.keyId, minBucket: refreshStart, maxBucket: refreshEnd }
+      })
+      litellmRefreshWindowsByIdentity.set(idKey, wins)
+    }
+
+    const litellmArchiveOwnersByIdentity = new Map()
+    for (const [idKey, byDay] of litellmDayCandidatesByIdentity.entries()) {
+      const winners = new Map()
+      for (const [dayBucket, byDev] of byDay.entries()) {
+        let bestKey = null
+        let bestSynced = -1
+        let bestTotal = -1
+        for (const [k, info] of byDev.entries()) {
+          if (info.synced > bestSynced || (info.synced === bestSynced && info.total > bestTotal)) {
+            bestKey = k
+            bestSynced = info.synced
+            bestTotal = info.total
+          }
+        }
+        if (bestKey) winners.set(dayBucket, bestKey)
+      }
+      litellmArchiveOwnersByIdentity.set(idKey, winners)
     }
 
     owners.identityFor = identityFor
@@ -1879,13 +1931,15 @@ export class UsageDb {
         }
         return owners.get(idKey) || null
       }
-      const segs = litellmSegmentsByIdentity.get(idKey)
-      if (segs && segs.length) {
-        const bucket = serverSourceBucketMs(hour)
-        for (const s of segs) {
-          if (bucket >= s.minBucket && bucket <= s.maxBucket) return s.keyId
+      const bucket = serverSourceBucketMs(hour)
+      const wins = litellmRefreshWindowsByIdentity.get(idKey)
+      if (wins && wins.length) {
+        for (const w of wins) {
+          if (bucket >= w.minBucket && bucket <= w.maxBucket) return w.keyId
         }
       }
+      const arch = litellmArchiveOwnersByIdentity.get(idKey)
+      if (arch && arch.has(bucket)) return arch.get(bucket)
       return owners.get(idKey) || null
     }
     owners.canonicalCliFor = (keyId, cli) => {
@@ -2131,7 +2185,7 @@ export class UsageDb {
 
     if (curDev?.id && eff === curDev.id) {
       if (!local.length) return cacheAndReturn(this.cloudFilteredRows(eff).map((r) => toCloudRec(r)))
-      const coveredHours = new Set(local.map((r) => `${hourBucketFor(r.cli, r.ts)}|${r.cli}|${r.model}`))
+      const coveredHours = new Set(local.map((r) => `${floorHourLocal(r.ts)}|${r.cli}|${r.model}`))
       const extraCloud = this.cloudFilteredRows(eff)
         .filter((r) => !coveredHours.has(`${r.hour}|${r.cli}|${r.model}`))
         .map((r) => toCloudRec(r))
@@ -2172,7 +2226,7 @@ export class UsageDb {
       const localCoveredServerDevIds = new Set()
       const localCoveredCurDevHours = new Set()
       for (const r of local) {
-        const rHour = hourBucketFor(r.cli, r.ts)
+        const rHour = floorHourLocal(r.ts)
         if (!isServerSourceCli(r.cli)) {
           keptLocal.push(r)
           localCoveredCurDevHours.add(`${rHour}|${r.cli}|${r.model}`)
@@ -2684,11 +2738,6 @@ export function floorHourLocal(ts) {
   if (_floorHourCache.size > 50000) _floorHourCache.clear()
   _floorHourCache.set(q, h)
   return h
-}
-
-function hourBucketFor(cli, ts) {
-  if (cli === 'cursor') return Math.floor(ts / 3600000) * 3600000
-  return floorHourLocal(ts)
 }
 
 export function floorDayLocal(ts) {

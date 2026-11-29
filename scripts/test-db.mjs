@@ -582,28 +582,6 @@ if (distinctCursorAcc.totals.all.total !== 300) {
     )
   }
 
-  // Verify Cursor ingest normalizes hourly buckets to UTC-hour boundaries even
-  // under fractional-hour TZs (Asia/Kolkata), so 12:15Z and 13:15Z never create
-  // misaligned overlapping intervals across devices.
-  const prevCursorTz = process.env.TZ
-  try {
-    process.env.TZ = 'Asia/Kolkata'
-    const ev1215 = Date.UTC(2026, 10, 29, 12, 15, 0)
-    const ev1315 = Date.UTC(2026, 10, 29, 13, 15, 0)
-    db.ingest([
-      { cli: 'cursor', ts: ev1215, model: 'claude-4.5', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, cost: 1.0, turns: 1 },
-      { cli: 'cursor', ts: ev1315, model: 'claude-4.5', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, cost: 1.0, turns: 1 },
-    ])
-    const normRows = db.hourlySince(0).filter((r) => r.cli === 'cursor')
-    if (normRows.length !== 2 || normRows[0].hour !== Date.UTC(2026, 10, 29, 12, 0, 0) || normRows[1].hour !== Date.UTC(2026, 10, 29, 13, 0, 0)) {
-      throw new Error(`Expected Cursor ingest in Asia/Kolkata to align to UTC hours 12:00Z & 13:00Z, got ${JSON.stringify(normRows)}`)
-    }
-    db.ingest([])
-  } finally {
-    if (prevCursorTz === undefined) delete process.env.TZ
-    else process.env.TZ = prevCursorTz
-  }
-
   // Verify legacy misaligned Cursor rows (e.g. older UTC 12:00Z vs newer Kolkata
   // 12:30Z) do not let the older device suppress the newer device's usage, while
   // duplicate copies (12:00Z vs 11:30Z) still deduplicate without doubling.
@@ -651,10 +629,12 @@ if (distinctCursorAcc.totals.all.total !== 300) {
   }
 
   // Verify LiteLLM preserves authoritative empty days inside the newest device's
-  // covered span while keeping archived days outside that span from older devices.
-  const liteDayArchived = Date.UTC(2026, 9, 1, 12, 0, 0) // >35d archived on dev-old
+  // 35-day refresh window while preserving archived days (including multi-month
+  // offline gaps) outside the refresh window from older devices.
+  const liteDayJan = Date.UTC(2026, 0, 15, 12, 0, 0) // Jan archive on dev-new
+  const liteDayJul = Date.UTC(2026, 6, 15, 12, 0, 0) // Jul archive gap only on dev-old
   const liteDayStart = Date.UTC(2026, 10, 10, 12, 0, 0)
-  const liteDayDeleted = Date.UTC(2026, 10, 18, 12, 0, 0) // deleted on server -> absent on dev-new, stale on dev-old
+  const liteDayDeleted = Date.UTC(2026, 10, 18, 12, 0, 0) // deleted on server inside 35d window
   const liteDayLatest = Date.UTC(2026, 10, 28, 12, 0, 0)
   db.saveCloudAccountSync({
     currentKeyId: 'dev-new',
@@ -667,16 +647,17 @@ if (distinctCursorAcc.totals.all.total !== 300) {
       { keyId: 'dev-old', updatedAt: gapNow - 5 * 86400000, status: { cliMeta: { 'litellm:p2': { label: 'Team Proxy', baseUrl: 'https://proxy.example.com/v1' } } } },
     ],
     hours: [
-      { keyId: 'dev-old', hour: liteDayArchived, cli: 'litellm:p2', model: 'gpt-4o', input: 100, output: 100, total: 200, cost: 2.0, turns: 2 },
+      { keyId: 'dev-new', hour: liteDayJan, cli: 'litellm:p1', model: 'gpt-4o', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
+      { keyId: 'dev-old', hour: liteDayJul, cli: 'litellm:p2', model: 'gpt-4o', input: 250, output: 250, total: 500, cost: 5.0, turns: 5 },
       { keyId: 'dev-old', hour: liteDayDeleted, cli: 'litellm:p2', model: 'gpt-4o', input: 400, output: 400, total: 800, cost: 8.0, turns: 4 },
       { keyId: 'dev-new', hour: liteDayStart, cli: 'litellm:p1', model: 'gpt-4o', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
       { keyId: 'dev-new', hour: liteDayLatest, cli: 'litellm:p1', model: 'gpt-4o', input: 150, output: 150, total: 300, cost: 3.0, turns: 3 },
     ],
   })
   const liteEmptyDayOv = db.cloudOverview('account', gapNow)
-  // Expected: 200 (archived Oct 1) + 100 (Nov 10) + 300 (Nov 28) = 600; stale Nov 18 (800) must stay suppressed!
-  if (liteEmptyDayOv.totals.all.total !== 600) {
-    throw new Error(`Expected LiteLLM authoritative empty day (Nov 18) to stay suppressed (total 600), got ${liteEmptyDayOv.totals.all.total}`)
+  // Expected: 100 (Jan) + 500 (Jul archived gap) + 100 (Nov 10) + 300 (Nov 28) = 1000; stale Nov 18 (800) suppressed!
+  if (liteEmptyDayOv.totals.all.total !== 1000) {
+    throw new Error(`Expected LiteLLM archived gap (700+300=1000) with Nov 18 suppressed, got ${liteEmptyDayOv.totals.all.total}`)
   }
 }
 
@@ -1010,6 +991,18 @@ try {
     if ((subUtc[0]?.totalTokens || 0) !== 0 || (subIst[0]?.totalTokens || 0) !== 200) {
       throw new Error(`Expected subscription stats to flip from 0 (UTC) to 200 (Asia/Kolkata), got ${subUtc[0]?.totalTokens} vs ${subIst[0]?.totalTokens}`)
     }
+    // Cursor ingest under fractional-hour TZ must preserve local-day attribution
+    // (00:15 Asia/Kolkata = 18:45 UTC stays on local midnight 18:30 UTC, not 18:00 UTC).
+    const ist0015 = Date.UTC(2026, 10, 28, 18, 45, 0)
+    const istMidnight = Date.UTC(2026, 10, 28, 18, 30, 0)
+    db.ingest([
+      { cli: 'cursor', ts: ist0015, model: 'claude-4.5', input: 50, output: 50, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, cost: 1.0, turns: 1 },
+    ])
+    const istTodayRows = db.hourlySince(istMidnight).filter((r) => r.cli === 'cursor')
+    if (istTodayRows.length !== 1 || istTodayRows[0].hour !== istMidnight) {
+      throw new Error(`Expected 00:15 IST Cursor row to stay on local day midnight 18:30Z, got ${JSON.stringify(istTodayRows)}`)
+    }
+    db.ingest([])
   } finally {
     if (prevTz === undefined) delete process.env.TZ
     else process.env.TZ = prevTz
