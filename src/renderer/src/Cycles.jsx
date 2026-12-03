@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { fmtCount, t, useLang } from './i18n.js'
+import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFormat.js'
 
 const compact = (n) => fmtCount(n)
+const usd = (n) => (Number(n) || 0).toFixed(2)
 const money = (n) => '$' + (Number(n) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const ratio = (cost, fee) => fee > 0 ? (cost / fee).toFixed(2) + '×' : '—'
 const date = (ms) => {
@@ -19,11 +21,23 @@ function Metric({ label, value, sub, accent }) {
 function Models({ models, total, labels = {} }) {
   const [expanded, setExpanded] = useState(false)
   if (!models.length) return <div className="cd-empty">{t('cd.noUsage')}</div>
-  return <div className="cd-models">{(expanded ? models : models.slice(0, 6)).map((m, i) => <div className="cd-model" key={JSON.stringify([m.cli, m.model])}>
-    <div><span title={m.model}>{m.model || '—'}</span><small>{labels[m.cli] || (m.cli.startsWith('litellm:') ? t('common.deletedProvider') : m.cli)} · {compact(m.turns)} {t('cd.requests')}</small></div>
-    <b title={m.total.toLocaleString()}>{compact(m.total)} <small>{total > 0 ? (m.total / total * 100).toFixed(1) : 0}%</small></b>
-    <div className="cd-track"><i style={{ width: `${total > 0 ? m.total / total * 100 : 0}%`, background: colors[i % colors.length] }} /></div><small>{money(m.cost)}</small>
-  </div>)}{models.length > 6 && <button className="cd-text-button" onClick={() => setExpanded(!expanded)}>{t(expanded ? 'cd.lessModels' : 'cd.allModels', { count: models.length })}</button>}</div>
+  return <div className="cd-models">{(expanded ? models : models.slice(0, 6)).map((m, i) => {
+    const rate = formatModelRate(m, t)
+    const avg = formatModelAvg(m, t)
+    const tip = formatModelTooltip(m, t, compact, usd)
+    return <div className="cd-model" key={JSON.stringify([m.cli, m.model])} title={tip}>
+      <div>
+        <span title={m.model}>{m.model || '—'}</span>
+        <small>
+          {labels[m.cli] || (m.cli.startsWith('litellm:') ? t('common.deletedProvider') : m.cli)} · {compact(m.turns)} {t('cd.requests')}
+          {rate && <> · {rate.isDefault && <em className="mrate-def">{t('rate.defaultTag')}</em>}{rate.text}</>}
+        </small>
+      </div>
+      <b title={m.total.toLocaleString()}>{compact(m.total)} <small>{total > 0 ? (m.total / total * 100).toFixed(1) : 0}%</small></b>
+      <div className="cd-track"><i style={{ width: `${total > 0 ? m.total / total * 100 : 0}%`, background: colors[i % colors.length] }} /></div>
+      <small>{money(m.cost)}{avg ? ` · ${avg}` : ''}</small>
+    </div>
+  })}{models.length > 6 && <button className="cd-text-button" onClick={() => setExpanded(!expanded)}>{t(expanded ? 'cd.lessModels' : 'cd.allModels', { count: models.length })}</button>}</div>
 }
 
 function UsageChart({ cycles, selected, onSelect }) {

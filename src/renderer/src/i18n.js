@@ -146,6 +146,17 @@ const en = {
   'app.cycleValue': 'used ${cost}',
   'app.cycleValueTip':
     'This billing cycle: ${cost} of usage at pay-as-you-go rates against the ${usd} fee — {pct}% of what you pay',
+  'rate.actual': 'actual spend',
+  'rate.defaultTag': 'default',
+  'rate.short': 'in ${in} · out ${out} · cr ${cr} /1M',
+  'rate.shortWithWrite': 'in ${in} · out ${out} · cr ${cr} · cw ${cw} /1M',
+  'rate.avg': 'avg ${avg}/1M',
+  'rate.tipActual': 'Billing: actual proxy spend',
+  'rate.tipTable': 'Rate ({key}): in ${in} · out ${out} · cache read ${cr} · cache write ${cw} / 1M',
+  'rate.tipDefault': 'Default rate (no model rule): in ${in} · out ${out} · cache read ${cr} · cache write ${cw} / 1M',
+  'rate.tipAvg': 'Effective unit cost: ${avg} / 1M tokens',
+  'rate.tipBreakdown': 'Input {in} · Output {out} · Cache read {cr}',
+  'rate.tipBreakdownWrite': 'Input {in} · Output {out} · Cache read {cr} · Cache write {cw}',
 
   // settings (Settings.jsx)
   'set.title': 'Settings',
@@ -575,6 +586,17 @@ const zh = {
   'app.spentIn': '本窗口内已用 {tokens} Token · 约 ${cost}',
   'app.cycleValue': '已用 ${cost}',
   'app.cycleValueTip': '本计费周期：按量计费约 ${cost}，订阅费 ${usd}——相当于所付费用的 {pct}%',
+  'rate.actual': '实付计费',
+  'rate.defaultTag': '默认',
+  'rate.short': '入${in} · 出${out} · 缓${cr} /1M',
+  'rate.shortWithWrite': '入${in} · 出${out} · 读${cr} · 写${cw} /1M',
+  'rate.avg': '均 ${avg}/1M',
+  'rate.tipActual': '计费方式：代理实际支出',
+  'rate.tipTable': '单价规则（{key}）：输入 ${in} · 输出 ${out} · 缓存读 ${cr} · 缓存写 ${cw} / 1M',
+  'rate.tipDefault': '默认单价（未命中模型规则）：输入 ${in} · 输出 ${out} · 缓存读 ${cr} · 缓存写 ${cw} / 1M',
+  'rate.tipAvg': '综合均价：${avg} / 1M tokens',
+  'rate.tipBreakdown': '输入 {in} · 输出 {out} · 缓存读 {cr}',
+  'rate.tipBreakdownWrite': '输入 {in} · 输出 {out} · 缓存读 {cr} · 缓存写 {cw}',
 
   // settings
   'set.title': '设置',

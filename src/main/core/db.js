@@ -3,7 +3,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { CONFIG_DIR } from './paths.js'
-import { costFor } from './pricing.js'
+import { costFor, pricingInfoFor } from './pricing.js'
 import { RESET_PERIODS, ANCHORED_PERIODS } from './subscriptions.js'
 
 const require = createRequire(import.meta.url)
@@ -2490,7 +2490,7 @@ export class UsageDb {
       addWeightedBucket(total, r, w)
       addWeightedBucket((perCli[cli] ||= blankBucket()), r, w)
       const mk = `${cli}|${r.model}`
-      const mb = (perModel[mk] ||= { cli, model: r.model, ...blankBucket() })
+      const mb = (perModel[mk] ||= { cli, model: r.model, pricing: pricingInfoFor(r.model, cli), ...blankBucket() })
       addWeightedBucket(mb, r, w)
     }
     roundWeightedBucket(total)
@@ -2721,15 +2721,34 @@ export class UsageDb {
     const eff = this.resolveDeviceId(deviceId)
     if (eff === 'local') {
       return this.rows(
-        'SELECT cli, model, SUM(total) AS total, SUM(cost) AS cost, SUM(turns) AS turns FROM usage_hourly WHERE hour >= ? AND hour < ? GROUP BY cli, model ORDER BY total DESC',
+        `SELECT cli, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead, SUM(cache_create) AS cacheCreate,
+                SUM(total) AS total, SUM(cost) AS cost, SUM(turns) AS turns
+         FROM usage_hourly WHERE hour >= ? AND hour < ? GROUP BY cli, model ORDER BY total DESC`,
         [fromMs, toMs]
-      )
+      ).map((m) => ({ ...m, pricing: pricingInfoFor(m.model, m.cli) }))
     }
     const rows = this.cloudFilteredRows(eff, fromMs, toMs)
     const byModel = new Map()
     for (const r of rows) {
       const k = `${r.cli}|${r.model}`
-      const cur = byModel.get(k) || { cli: r.cli, model: r.model, total: 0, cost: 0, turns: 0 }
+      const cur = byModel.get(k) || {
+        cli: r.cli,
+        model: r.model,
+        pricing: pricingInfoFor(r.model, r.cli),
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheCreate: 0,
+        total: 0,
+        cost: 0,
+        turns: 0,
+      }
+      cur.input += r.input || 0
+      cur.output += r.output || 0
+      cur.cacheRead += r.cache_read || 0
+      cur.cacheCreate += r.cache_create || 0
       cur.total += r.total || 0
       cur.cost += r.cost || 0
       cur.turns += r.turns || 0

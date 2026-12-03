@@ -1182,5 +1182,87 @@ console.log('multi-device account overview, cross-device LiteLLM dedupe, keyAlia
   }
 }
 
+// Verify Gemini 4 / 3.1 Pro pricing accuracy and per-model pricing metadata
+{
+  const { costFor, pricingInfoFor } = await import('../src/main/core/pricing.js')
+  const neonInfo = pricingInfoFor('Gemini 4 Neon (XHigh)', 'agy')
+  if (neonInfo.source !== 'table' || neonInfo.input !== 3 || neonInfo.output !== 15 || neonInfo.cacheRead !== 0.15 || neonInfo.cacheWrite !== 3.75) {
+    throw new Error(`Unexpected Gemini 4 Neon pricingInfo: ${JSON.stringify(neonInfo)}`)
+  }
+  const neonIdInfo = pricingInfoFor('gemini-4-neon', 'agy')
+  if (neonIdInfo.input !== 3 || neonIdInfo.output !== 15 || neonIdInfo.cacheRead !== 0.15) {
+    throw new Error(`Unexpected gemini-4-neon pricingInfo: ${JSON.stringify(neonIdInfo)}`)
+  }
+  const neonCost = costFor({
+    model: 'Gemini 4 Neon (XHigh)',
+    input: 1_000_000,
+    output: 1_000_000,
+    cacheRead: 10_000_000,
+    cacheCreate: 0,
+    reasoning: 500_000,
+    reasoningIncludedInOutput: true,
+  })
+  // 1M * $3 + 1M * $15 + 10M * $0.15 = $19.50 (reasoning already included in output)
+  if (Math.abs(neonCost - 19.5) > 1e-6) {
+    throw new Error(`Expected Gemini 4 Neon cost $19.50, got ${neonCost}`)
+  }
+  const hydroInfo = pricingInfoFor('Gemini 4 Hydrogen (High)', 'agy')
+  if (hydroInfo.input !== 1.5 || hydroInfo.output !== 7.5 || hydroInfo.cacheRead !== 0.075) {
+    throw new Error(`Unexpected Gemini 4 Hydrogen pricingInfo: ${JSON.stringify(hydroInfo)}`)
+  }
+  const argonInfo = pricingInfoFor('gemini-4-argon', 'agy')
+  if (argonInfo.input !== 4 || argonInfo.output !== 20 || argonInfo.cacheRead !== 0.2) {
+    throw new Error(`Unexpected gemini-4-argon pricingInfo: ${JSON.stringify(argonInfo)}`)
+  }
+  const pro31Info = pricingInfoFor('gemini-3.1-pro-preview', 'gemini')
+  if (pro31Info.input !== 2.5 || pro31Info.output !== 15 || pro31Info.cacheRead !== 0.25) {
+    throw new Error(`Unexpected gemini-3.1-pro-preview pricingInfo: ${JSON.stringify(pro31Info)}`)
+  }
+  const liteInfo = pricingInfoFor('mimo-v2.5', 'litellm:p1')
+  if (liteInfo.source !== 'actual') {
+    throw new Error(`Expected LiteLLM pricingInfo source='actual', got ${JSON.stringify(liteInfo)}`)
+  }
+  const defInfo = pricingInfoFor('unknown-model-xyz', 'cursor')
+  if (defInfo.source !== 'default' || defInfo.input !== 1 || defInfo.output !== 5) {
+    throw new Error(`Unexpected default pricingInfo: ${JSON.stringify(defInfo)}`)
+  }
+  const pDbPath = path.join(os.tmpdir(), 'aimon-test-pricing-meta.sqlite')
+  fs.rmSync(pDbPath, { force: true })
+  try {
+    const pdb = await new UsageDb({ dbPath: pDbPath }).open()
+    const baseHour = floorHourLocal(Date.now())
+    pdb.ingest([
+      {
+        ts: baseHour,
+        cli: 'agy',
+        model: 'Gemini 4 Neon (XHigh)',
+        project: 'p1',
+        sessionId: 's1',
+        input: 1_000_000,
+        output: 1_000_000,
+        cacheRead: 10_000_000,
+        cacheCreate: 0,
+        reasoning: 500_000,
+        reasoningIncludedInOutput: true,
+        total: 12_000_000,
+        turns: 1,
+      },
+    ])
+    const localModels = pdb.models(baseHour, baseHour + 3600000, 'local')
+    if (
+      localModels.length !== 1 ||
+      Math.abs(localModels[0].cost - 19.5) > 1e-6 ||
+      localModels[0].pricing?.input !== 3 ||
+      localModels[0].pricing?.output !== 15 ||
+      localModels[0].pricing?.cacheRead !== 0.15
+    ) {
+      throw new Error(`Unexpected db.models() pricing metadata: ${JSON.stringify(localModels)}`)
+    }
+    pdb.close()
+  } finally {
+    fs.rmSync(pDbPath, { force: true })
+  }
+}
+
 fs.rmSync(dbPath, { force: true })
 console.log('\nOK (temp db removed)')

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { fmtCount, t, useLang } from './i18n.js'
 import { SubscriptionDashboard, DeviceSwitchSeg } from './Cycles.jsx'
+import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFormat.js'
 
 // The 5 fixed built-in CLIs. LiteLLM providers are NOT listed here — they're
 // dynamic, DB-backed entries (`litellm:<providerId>`) fetched via
@@ -530,17 +531,32 @@ function Breakdown({ mode, setMode, models, projects, CLI, label, plans, allowPr
               {models.map((m) => {
                 const meta = metaFor(CLI, m.cli)
                 const pct = (100 * m.total) / totalModelTokens
+                const rate = formatModelRate(m, t)
+                const avg = formatModelAvg(m, t)
+                const tip = formatModelTooltip(m, t, compact, usd)
                 return (
                   <div className="mrow" key={m.cli + m.model}>
                     <span className="dot" style={{ background: meta.color }} />
                     <div className="mname-wrap">
                       <span className="mname" title={m.model}>{m.model}</span>
-                      <span className="mmeta">{meta.label} · {m.turns.toLocaleString()} {t('rep.turns')}</span>
+                      <span className="mmeta" title={tip}>
+                        {meta.label} · {m.turns.toLocaleString()} {t('rep.turns')}
+                        {rate && (
+                          <>
+                            {' · '}
+                            {rate.isDefault && <em className="mrate-def">{t('rate.defaultTag')}</em>}
+                            {rate.text}
+                          </>
+                        )}
+                      </span>
                     </div>
                     <div className="mtrack"><div className="mfill" style={{ width: (100 * m.total) / maxModel + '%', background: meta.color }} /></div>
                     <span className="mpct">{pct >= 10 ? Math.round(pct) : pct.toFixed(1)}%</span>
                     <span className="mtok" title={num(m.total)}>{compact(m.total)}</span>
-                    <span className="mcost">${usd(m.cost)}</span>
+                    <div className="mcost-wrap" title={tip}>
+                      <span className="mcost">${usd(m.cost)}</span>
+                      {avg && <span className="munit">{avg}</span>}
+                    </div>
                   </div>
                 )
               })}
@@ -631,17 +647,32 @@ function PlanBreakdown({ bd, CLI }) {
               {b.models.map((m) => {
                 const meta = metaFor(CLI, m.cli)
                 const pct = (100 * m.total) / bucketTokens
+                const rate = formatModelRate(m, t)
+                const avg = formatModelAvg(m, t)
+                const tip = formatModelTooltip(m, t, compact, usd)
                 return (
                   <div className="mrow" key={m.cli + m.model}>
                     <span className="dot sm" style={{ background: meta.color }} />
                     <div className="mname-wrap">
                       <span className="mname" title={m.model}>{m.model}</span>
-                      <span className="mmeta">{meta.label} · {m.turns.toLocaleString()} {t('rep.turns')}</span>
+                      <span className="mmeta" title={tip}>
+                        {meta.label} · {m.turns.toLocaleString()} {t('rep.turns')}
+                        {rate && (
+                          <>
+                            {' · '}
+                            {rate.isDefault && <em className="mrate-def">{t('rate.defaultTag')}</em>}
+                            {rate.text}
+                          </>
+                        )}
+                      </span>
                     </div>
                     <div className="mtrack"><div className="mfill" style={{ width: (100 * m.total) / maxModel + '%', background: meta.color }} /></div>
                     <span className="mpct">{pct >= 10 ? Math.round(pct) : pct.toFixed(1)}%</span>
                     <span className="mtok" title={num(m.total)}>{compact(m.total)}</span>
-                    <span className="mcost">${usd(m.cost)}</span>
+                    <div className="mcost-wrap" title={tip}>
+                      <span className="mcost">${usd(m.cost)}</span>
+                      {avg && <span className="munit">{avg}</span>}
+                    </div>
                   </div>
                 )
               })}

@@ -1,4 +1,4 @@
-import { costFor } from './pricing.js'
+import { costFor, pricingInfoFor } from './pricing.js'
 
 // Subscription-plan cost tracking. A subscription row (db.js `subscriptions`)
 // describes a monthly flat fee (USD) the user pays for one or more usage
@@ -231,7 +231,22 @@ export function computeSubscriptionStats(sub, records, nowMs = Date.now(), { ful
       c.turns += r.turns || 1
       if (includeModels) {
         const key = `${r.cli}|${r.model}`
-        const m = c.models.get(key) || { cli: r.cli, model: r.model, total: 0, cost: 0, turns: 0 }
+        const m = c.models.get(key) || {
+          cli: r.cli,
+          model: r.model,
+          pricing: pricingInfoFor(r.model, r.cli),
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheCreate: 0,
+          total: 0,
+          cost: 0,
+          turns: 0,
+        }
+        m.input += r.input || 0
+        m.output += r.output || 0
+        m.cacheRead += r.cacheRead || 0
+        m.cacheCreate += r.cacheCreate || 0
         m.total += r.total
         m.cost += cost
         m.turns += r.turns || 1
@@ -428,8 +443,8 @@ export function computeCycleDashboard(subs, records, nowMs = Date.now()) {
     const models = new Map()
     for (const c of cycles) for (const m of c.models || []) {
       const key = JSON.stringify([m.cli, m.model])
-      const sum = models.get(key) || { ...m, total: 0, cost: 0, turns: 0 }
-      for (const k of ['total', 'cost', 'turns']) sum[k] += m[k]
+      const sum = models.get(key) || { ...m, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, total: 0, cost: 0, turns: 0 }
+      for (const k of ['input', 'output', 'cacheRead', 'cacheCreate', 'total', 'cost', 'turns']) sum[k] += m[k] || 0
       models.set(key, sum)
     }
     return [...models.values()].sort((a, b) => b.total - a.total)
@@ -531,8 +546,8 @@ function groupPlanBuckets(plans) {
     g.cycles.push(...(p.cycles || []).map((c) => ({ ...c, periodId: p.id })))
     for (const m of p.models || []) {
       const key = m.cli + '|' + m.model
-      const sum = g.models.get(key) || { ...m, total: 0, cost: 0, turns: 0 }
-      for (const field of ['total', 'cost', 'turns']) sum[field] += m[field] || 0
+      const sum = g.models.get(key) || { ...m, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, total: 0, cost: 0, turns: 0 }
+      for (const field of ['input', 'output', 'cacheRead', 'cacheCreate', 'total', 'cost', 'turns']) sum[field] += m[field] || 0
       g.models.set(key, sum)
     }
   }
@@ -588,9 +603,24 @@ export function computePlanTimeline(subs, records, fromMs, toMs, nowMs = Date.no
     const mkey = r.cli + '|' + r.model
     let m = b.models.get(mkey)
     if (!m) {
-      m = { cli: r.cli, model: r.model, total: 0, cost: 0, turns: 0 }
+      m = {
+        cli: r.cli,
+        model: r.model,
+        pricing: pricingInfoFor(r.model, r.cli),
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheCreate: 0,
+        total: 0,
+        cost: 0,
+        turns: 0,
+      }
       b.models.set(mkey, m)
     }
+    m.input += r.input || 0
+    m.output += r.output || 0
+    m.cacheRead += r.cacheRead || 0
+    m.cacheCreate += r.cacheCreate || 0
     m.total += r.total
     m.cost += cost
     m.turns += r.turns || 1
@@ -955,9 +985,24 @@ export function computePlanBreakdown(subs, records, fromMs, toMs, nowMs = Date.n
     const key = r.cli + '|' + r.model
     let m = b.models.get(key)
     if (!m) {
-      m = { cli: r.cli, model: r.model, total: 0, cost: 0, turns: 0 }
+      m = {
+        cli: r.cli,
+        model: r.model,
+        pricing: pricingInfoFor(r.model, r.cli),
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheCreate: 0,
+        total: 0,
+        cost: 0,
+        turns: 0,
+      }
       b.models.set(key, m)
     }
+    m.input += r.input || 0
+    m.output += r.output || 0
+    m.cacheRead += r.cacheRead || 0
+    m.cacheCreate += r.cacheCreate || 0
     m.total += r.total
     m.cost += cost
     m.turns += r.turns || 1

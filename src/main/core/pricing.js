@@ -14,9 +14,21 @@ const TABLE = [
   ['composer', 1.25, 10, 0.125, 1.25],
   ['o3', 2, 8, 0.5, 2],
   ['codex', 1.25, 10, 0.125, 1.25],
+  // Gemini 4 family (official Google AI / Vertex AI global standard tier;
+  // output includes thinking, cache read = 5% of input, cache write = 1.25x
+  // input; gemini-4-argon routes to gemini-4-carbon rates).
+  ['gemini 4 carbon', 4, 20, 0.2, 5],
+  ['gemini-4-carbon', 4, 20, 0.2, 5],
+  ['gemini 4 argon', 4, 20, 0.2, 5],
+  ['gemini-4-argon', 4, 20, 0.2, 5],
+  ['gemini 4 neon', 3, 15, 0.15, 3.75],
+  ['gemini-4-neon', 3, 15, 0.15, 3.75],
+  ['gemini 4 hydrogen', 1.5, 7.5, 0.075, 1.875],
+  ['gemini-4-hydrogen', 1.5, 7.5, 0.075, 1.875],
   // Antigravity records carry display names ("Gemini 3.1 Pro (High)",
   // "Claude Opus 4.6 (Thinking)"), hence the space-separated keys.
   ['gemini 3.1 pro', 2.5, 15, 0.25, 2.5],
+  ['gemini-3.1-pro', 2.5, 15, 0.25, 2.5],
   ['gemini 3', 0.3, 2.5, 0.03, 0.3],
   ['claude opus', 15, 75, 1.5, 18.75],
   ['claude sonnet', 3, 15, 0.3, 3.75],
@@ -29,8 +41,9 @@ const TABLE = [
 
 const DEFAULT = [1, 5, 0.1, 1]
 const _ratesCache = new Map()
+const _infoCache = new Map()
 
-function ratesFor(model) {
+export function ratesFor(model) {
   const raw = model || ''
   let cached = _ratesCache.get(raw)
   if (cached) return cached
@@ -44,6 +57,42 @@ function ratesFor(model) {
   if (!cached) cached = DEFAULT
   if (_ratesCache.size > 2000) _ratesCache.clear()
   _ratesCache.set(raw, cached)
+  return cached
+}
+
+// Per-model unit-pricing metadata (USD per 1,000,000 tokens) for UI display.
+// LiteLLM sources carry real spend reported by the proxy rather than estimates
+// from TABLE, so they are tagged `source: 'actual'`.
+export function pricingInfoFor(model, cli = null) {
+  const isActual = typeof cli === 'string' && cli.startsWith('litellm:')
+  const raw = model || ''
+  const cacheKey = (isActual ? '1:' : '0:') + raw
+  let cached = _infoCache.get(cacheKey)
+  if (cached) return cached
+  if (isActual) {
+    cached = Object.freeze({
+      source: 'actual',
+      matchedKey: null,
+      input: null,
+      output: null,
+      cacheRead: null,
+      cacheWrite: null,
+    })
+  } else {
+    const m = raw.toLowerCase()
+    for (const [key, input, output, cacheRead, cacheWrite] of TABLE) {
+      if (m.includes(key)) {
+        cached = Object.freeze({ source: 'table', matchedKey: key, input, output, cacheRead, cacheWrite })
+        break
+      }
+    }
+    if (!cached) {
+      const [input, output, cacheRead, cacheWrite] = DEFAULT
+      cached = Object.freeze({ source: 'default', matchedKey: null, input, output, cacheRead, cacheWrite })
+    }
+  }
+  if (_infoCache.size > 2000) _infoCache.clear()
+  _infoCache.set(cacheKey, cached)
   return cached
 }
 
