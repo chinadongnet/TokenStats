@@ -201,6 +201,7 @@ async function init() {
   const migratedAgy = [
     db?.markMigration('agy-output-cost-and-response-id-v1'),
     db?.markMigration('agy-desktop-conversations-v1'),
+    db?.markMigration('gemini-4-pricing-v1'),
   ].some(Boolean)
   if (migratedAgy) {
     // Corrected historical AGY costs or newly indexed desktop AGY conversations

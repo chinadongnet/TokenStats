@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { fmtCount, t, useLang } from './i18n.js'
+import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFormat.js'
 
 // The 5 fixed built-in CLIs. LiteLLM providers are NOT listed here — they're
 // dynamic, DB-backed entries (`litellm:<providerId>`) merged in at render time
@@ -259,7 +260,8 @@ function QuotaBig({ plan, now, color }) {
 }
 
 // One plan's models as a segmented bar (widths ∝ tokens, shaded in the plan's
-// color) plus a compact legend — the current-period breakdown, grouped in place.
+// color) plus a per-model breakdown showing tokens, cost, and unit pricing
+// rates (USD / 1M tokens + blended average) right inside the card.
 function ModelBar({ models, color }) {
   const total = models.reduce((a, m) => a + (m.total || 0), 0) || 1
   const cols = tints(color, models.length)
@@ -267,16 +269,40 @@ function ModelBar({ models, color }) {
     <div className="models">
       <div className="segbar">
         {models.map((m, i) => (
-          <span key={m.cli + m.model} style={{ width: `${(100 * (m.total || 0)) / total}%`, background: cols[i] }} title={`${m.model} · ${compact(m.total)}`} />
+          <span
+            key={m.cli + m.model}
+            style={{ width: `${(100 * (m.total || 0)) / total}%`, background: cols[i] }}
+            title={formatModelTooltip(m, t, compact, usd)}
+          />
         ))}
       </div>
-      <div className="pleg">
-        {models.map((m, i) => (
-          <span key={m.cli + m.model} title={m.model}>
-            <i style={{ background: cols[i] }} />
-            {shortModel(m.model)} <b>{compact(m.total)}</b>
-          </span>
-        ))}
+      <div className="mlist">
+        {models.map((m, i) => {
+          const rate = formatModelRate(m, t)
+          const avg = formatModelAvg(m, t)
+          const tip = formatModelTooltip(m, t, compact, usd)
+          return (
+            <div className="mitem" key={m.cli + m.model} title={tip}>
+              <div className="mitem-top">
+                <i style={{ background: cols[i] }} />
+                <span className="mitem-name">{shortModel(m.model)}</span>
+                <b className="mitem-tok">{compact(m.total)}</b>
+                <span className="mitem-cost">${usd(m.cost)}</span>
+              </div>
+              {(rate || avg) && (
+                <div className="mitem-sub">
+                  {rate && (
+                    <span className="mrate">
+                      {rate.isDefault && <em className="mrate-def">{t('rate.defaultTag')}</em>}
+                      {rate.text}
+                    </span>
+                  )}
+                  {avg && <span className="mavg">{avg}</span>}
+                </div>
+              )}
+            </div>
+          )
+        })}
       </div>
     </div>
   )

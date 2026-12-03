@@ -7,7 +7,7 @@ import { codex } from './parsers/codex.js'
 import { geminiJsonl, geminiJson } from './parsers/gemini.js'
 import { antigravity } from './parsers/antigravity.js'
 import { cursor } from './parsers/cursor.js'
-import { costFor } from './pricing.js'
+import { costFor, pricingInfoFor } from './pricing.js'
 import { CLIS } from './paths.js'
 
 const PARSERS = [claude, codex, geminiJsonl, geminiJson, antigravity, cursor]
@@ -605,19 +605,20 @@ export class Store extends EventEmitter {
       // Model IDs are shared across CLIs/providers. Keep source identity so
       // Cursor bootstrap rows cannot absorb AGY's use of the same Opus model.
       const modelKey = JSON.stringify([r.cli, r.model])
-      if (!perModel.has(modelKey)) perModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
+      const pricing = pricingInfoFor(r.model, r.cli)
+      if (!perModel.has(modelKey)) perModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
       add(perModel.get(modelKey), r, cost)
 
       if (isToday) {
-        if (!todayPerModel.has(modelKey)) todayPerModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
+        if (!todayPerModel.has(modelKey)) todayPerModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
         add(todayPerModel.get(modelKey), r, cost)
       }
       if (inWeek) {
-        if (!weekPerModel.has(modelKey)) weekPerModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
+        if (!weekPerModel.has(modelKey)) weekPerModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
         add(weekPerModel.get(modelKey), r, cost)
       }
       if (inMonth) {
-        if (!monthPerModel.has(modelKey)) monthPerModel.set(modelKey, { model: r.model, cli: r.cli, ...blank() })
+        if (!monthPerModel.has(modelKey)) monthPerModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
         add(monthPerModel.get(modelKey), r, cost)
       }
 
