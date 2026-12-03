@@ -16,7 +16,7 @@ process.env.AIMON_AGY_DESKTOP_ROOT = path.join(root, 'AGY_DESKTOP')
 process.env.AIMON_CONFIG = path.join(root, 'config.json')
 await fsp.writeFile(process.env.AIMON_CONFIG, '{}')
 
-const { Store } = await import('../src/main/core/store.js')
+const { Store, readRange } = await import('../src/main/core/store.js')
 const { parseCreateTableSchema, withSqliteBtreeReader } = await import('../src/main/core/sqliteBtree.js')
 const { antigravity, parseFileBtree, parseFileSqlJs } = await import('../src/main/core/parsers/antigravity.js')
 const { codexResetWindows } = await import('../src/main/core/parsers/codex.js')
@@ -278,7 +278,81 @@ try {
   await fsp.writeFile(cachePath, await gzipAsync(Buffer.from(JSON.stringify({ version: 999, files: [] }))))
   assert.equal(await corruptStore.loadCache(), false, 'wrong cache version must fail safely')
 
-  // 5. Native recursive fs.watch live delivery (subdirectory creation + file write, < 3s)
+  // 5. Bounded initial readRange & concurrent Codex rollout growth guard
+  {
+    const raceCodex = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-race-growth.jsonl')
+    const mkEv = (tot) =>
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-04T01:30:00.000Z',
+        payload: {
+          type: 'token_count',
+          info: { total_token_usage: { input_tokens: tot - 10, cached_input_tokens: 0, output_tokens: 10, reasoning_output_tokens: 0, total_tokens: tot } },
+        },
+      }) + '\n'
+    const line1 = mkEv(100)
+    const line2 = mkEv(200)
+    const line3 = mkEv(300)
+    await fsp.writeFile(raceCodex, line1 + line2 + line3)
+    const len1 = Buffer.byteLength(line1)
+    const bounded = await readRange(raceCodex, 0, len1)
+    assert.equal(bounded.length, len1, 'readRange(start=0) must strictly honor end byte bound')
+
+    // Simulate the file growing from len1 -> full size between stat() and readRange()
+    const raceStore = new Store()
+    const origStat = fsp.stat
+    let spoofed = false
+    fsp.stat = async (p, ...rest) => {
+      const s = await origStat.call(fsp, p, ...rest)
+      if (!spoofed && p === raceCodex) {
+        spoofed = true
+        return Object.assign(Object.create(Object.getPrototypeOf(s)), s, { size: len1, mtimeMs: s.mtimeMs - 1000 })
+      }
+      return s
+    }
+    try {
+      await raceStore.ingestFile(raceCodex)
+      assert.equal(raceStore.files.get(raceCodex).size, len1)
+      assert.equal(raceStore.files.get(raceCodex).records.reduce((n, r) => n + r.total, 0), 100)
+    } finally {
+      fsp.stat = origStat
+    }
+    await raceStore.ingestFile(raceCodex)
+    assert.equal(
+      raceStore.files.get(raceCodex).records.reduce((n, r) => n + r.total, 0),
+      300,
+      'subsequent ingest must tail remaining bytes without replaying cumulative Codex events'
+    )
+    await fsp.rm(raceCodex, { force: true })
+  }
+
+  // 6. Preserve records when directory traversal fails with EACCES
+  {
+    const errStore = new Store()
+    await errStore.scanAllLocal({ fullSignature: false })
+    const beforeClaudeTotal = errStore.snapshot().perCli.claude.total
+    assert.ok(beforeClaudeTotal > 0)
+    const origReaddir = fsp.readdir
+    const blockedDir = path.join(process.env.AIMON_CLAUDE_ROOT, 'proj-a')
+    fsp.readdir = async (dir, ...rest) => {
+      if (path.resolve(String(dir)).toLowerCase() === path.resolve(blockedDir).toLowerCase()) {
+        const e = new Error('permission denied')
+        e.code = 'EACCES'
+        throw e
+      }
+      return origReaddir.call(fsp, dir, ...rest)
+    }
+    try {
+      const changedOnErr = await errStore.scanAllLocal({ fullSignature: false })
+      assert.equal(changedOnErr, false, 'EACCES during directory walk must not prune existing records')
+      assert.equal(errStore.files.has(claudeFile), true, 'existing file under unreadable dir must be preserved')
+      assert.equal(errStore.snapshot().perCli.claude.total, beforeClaudeTotal)
+    } finally {
+      fsp.readdir = origReaddir
+    }
+  }
+
+  // 7. Native recursive fs.watch live delivery (subdirectory creation + file write, < 3s)
   const watchStore = new Store()
   await watchStore.start()
   try {

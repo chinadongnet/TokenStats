@@ -254,7 +254,8 @@ export class Store extends EventEmitter {
     let stat
     try {
       stat = await fsp.stat(file)
-    } catch {
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return false
       const prev = this.files.get(file)
       const deleted = this.files.delete(file)
       if (deleted) this._cacheDirty = true
@@ -318,6 +319,7 @@ export class Store extends EventEmitter {
     const prevRecords = entry.records
     const beforeCodexLimits = parser === codex ? exportCodexLimitsState() : null
     let recordsChanged = true
+    let nextSize = stat.size
     try {
       if (parser.kind === 'json') {
         const text = await fsp.readFile(file, 'utf8')
@@ -359,6 +361,7 @@ export class Store extends EventEmitter {
         }
         if (stat.size > start) {
           const chunk = await readRange(file, start, stat.size)
+          nextSize = start + chunk.length
           const bytes = entry.tail?.length ? Buffer.concat([entry.tail, chunk]) : chunk
           const end = bytes.lastIndexOf(10)
           // Keep incomplete JSON AND split UTF-8 bytes until the writer appends
@@ -385,7 +388,7 @@ export class Store extends EventEmitter {
       entry.lastError = message
       return false
     }
-    entry.size = stat.size
+    entry.size = nextSize
     entry.mtimeMs = stat.mtimeMs
     entry.sidecarsSig = sidecarsSig
     entry.signature = signature
@@ -451,13 +454,15 @@ export class Store extends EventEmitter {
     let changed = false
     const scannedParsers = new Set()
     const seenFiles = new Set()
+    const failedDirs = []
     const now = Date.now()
     for (const parser of PARSERS) {
       if (localOnly && parser.network) continue
       scannedParsers.add(parser)
       const sidecarSuffixes = parser.sidecars || []
       for (const root of parser.roots) {
-        const { files, existingSidecars } = await walk(root, parser.match, sidecarSuffixes)
+        const { files, existingSidecars, failedDirs: walkFailed } = await walk(root, parser.match, sidecarSuffixes)
+        if (walkFailed.length) failedDirs.push(...walkFailed)
         if (!files.length) continue
         for (const f of files) seenFiles.add(f)
         // On routine 8s sweeps (`hotOnly`), avoid calling fsp.stat() on
@@ -488,10 +493,21 @@ export class Store extends EventEmitter {
       }
     }
     // Prune deleted or stale cached files belonging to parsers we just walked.
+    // Never prune entries under directories whose readdir failed (e.g. transient
+    // EACCES on an extra root), and confirm missing status via stat before deleting.
     for (const [key, entry] of [...this.files.entries()]) {
       if (key.startsWith('poller:') || key.startsWith('bootstrap:') || key.startsWith('virtual:')) continue
       if (!entry?.parser || !scannedParsers.has(entry.parser)) continue
-      if (!seenFiles.has(key)) {
+      if (seenFiles.has(key)) continue
+      const nk = norm(key)
+      if (failedDirs.some((d) => inRoot(nk, d))) continue
+      let missing = false
+      try {
+        await fsp.stat(key)
+      } catch (err) {
+        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') missing = true
+      }
+      if (missing) {
         this.files.delete(key)
         if (!entry.parser.network) this._cacheDirty = true
         if (entry.records?.length) changed = true
@@ -1325,8 +1341,7 @@ async function mapWithConcurrency(items, concurrency, fn) {
   )
 }
 
-async function readRange(file, start, end) {
-  if (start === 0) return fsp.readFile(file)
+export async function readRange(file, start, end) {
   const len = end - start
   if (len <= 0) return Buffer.alloc(0)
   const handle = await fsp.open(file, 'r')
@@ -1347,11 +1362,13 @@ async function readRange(file, start, end) {
 async function walk(root, match, sidecarSuffixes = []) {
   const files = []
   const existingSidecars = sidecarSuffixes.length ? new Set() : null
+  const failedDirs = []
   async function rec(dir) {
     let entries
     try {
       entries = await fsp.readdir(dir, { withFileTypes: true })
-    } catch {
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') failedDirs.push(dir)
       return
     }
     for (const e of entries) {
@@ -1364,5 +1381,5 @@ async function walk(root, match, sidecarSuffixes = []) {
     }
   }
   await rec(root)
-  return { files, existingSidecars }
+  return { files, existingSidecars, failedDirs }
 }
