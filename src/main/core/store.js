@@ -1,34 +1,45 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import zlib from 'node:zlib'
+import { promisify } from 'node:util'
 import { EventEmitter } from 'node:events'
 import { claude } from './parsers/claude.js'
-import { codex } from './parsers/codex.js'
+import { codex, exportCodexLimitsState, importCodexLimitsState } from './parsers/codex.js'
 import { geminiJsonl, geminiJson } from './parsers/gemini.js'
 import { antigravity } from './parsers/antigravity.js'
 import { cursor } from './parsers/cursor.js'
 import { costFor, pricingInfoFor } from './pricing.js'
 import { CLIS } from './paths.js'
 
+const gzipAsync = promisify(zlib.gzip)
+const gunzipAsync = promisify(zlib.gunzip)
+
 const PARSERS = [claude, codex, geminiJsonl, geminiJson, antigravity, cursor]
 
-// How often the local sweep re-checks every known file (see start()). Codex
-// appends to its open rollout file without the mtime ever moving, so chokidar
-// stats the file on the OS event, sees no movement and drops it — measured on
-// a real machine, 98% of a day's Codex usage never reached the UI. A warm
-// sweep over ~2.6k files costs ~550ms and is almost entirely fs.stat.
-export const SWEEP_MS = 5 * 1000
-const FULL_SIG_EVERY_SWEEPS = 12 // ~60s full SQLite header check for old inactive DBs
-const RECENT_SIG_WINDOW_MS = 24 * 3600 * 1000
+// How often the local sweep re-checks known files (see start()). Native
+// recursive fs.watch already handles normal writes within ~400ms; this sweep is
+// the fallback for Windows writers that append without advancing mtime (Codex
+// rollouts, open SQLite WAL files). Routine 8s sweeps only stat new, live-WAL,
+// Codex, or recently-active (2h) files; every ~64s stats all files; every ~10m
+// also checks headers of 24h-warm DBs.
+export const SWEEP_MS = 8 * 1000
+const FULL_STAT_EVERY_SWEEPS = 8 // ~64s full stat across all files
+const FULL_SIG_EVERY_SWEEPS = 75 // ~10 min header sweep for 24h-warm DBs
+const HOT_STAT_WINDOW_MS = 2 * 3600 * 1000
+const RECENT_SIG_WINDOW_MS = 15 * 60 * 1000
+const COLD_FULL_SIG_WINDOW_MS = 24 * 3600 * 1000
 const LARGE_WATCH_BYTES = 4 * 1024 * 1024
 const LARGE_WATCH_COOLDOWN_MS = 5000
+const SCAN_CONCURRENCY = 8
+const PARSE_CACHE_VERSION = 1
 
 // In-memory index of every parsed file:
 //   path -> { parser, size, mtimeMs, state, records[] }
 // JSONL files are tailed incrementally from the last byte offset; JSON files
 // (Gemini) are re-parsed whole. Aggregation is computed on demand from records.
 export class Store extends EventEmitter {
-  constructor() {
+  constructor({ cachePath = null } = {}) {
     super()
     this.files = new Map()
     this.history = new Map()
@@ -36,6 +47,11 @@ export class Store extends EventEmitter {
     this._scanTimer = null
     this._pollTimers = []
     this._ingesting = new Map()
+    this._cachePath = cachePath
+    this._cacheDirty = false
+    this._cacheLoaded = false
+    this._cacheSaveTimer = null
+    this._cacheSaving = null
     // Pollers are usage sources with no local files to watch — currently just
     // LiteLLM providers, whose usage lives entirely on the proxy server(s).
     // Unlike PARSERS this is NOT a static list: each LiteLLM provider row in
@@ -44,6 +60,135 @@ export class Store extends EventEmitter {
     // providers are added/edited/removed/toggled. Each entry exposes `cli`
     // and an async `poll()` returning that source's current full record set.
     this.pollers = []
+  }
+
+  // ---- persistent per-file parse cache ------------------------------------
+
+  async loadCache() {
+    if (!this._cachePath) return false
+    try {
+      const gz = await fsp.readFile(this._cachePath)
+      const raw = await gunzipAsync(gz)
+      const doc = JSON.parse(raw.toString('utf8'))
+      if (!doc || doc.version !== PARSE_CACHE_VERSION || !Array.isArray(doc.files)) return false
+      if (doc.codexLimits) importCodexLimitsState(doc.codexLimits)
+      const savedAt = Number(doc.savedAt) || 0
+      let restored = 0
+      for (const row of doc.files) {
+        if (!Array.isArray(row) || row.length < 7) continue
+        const [file, size, mtimeMs, sidecarsSig, signature, state, records] = row
+        if (typeof file !== 'string' || !Array.isArray(records)) continue
+        const parser = this.parserFor(file)
+        if (!parser || parser.network) continue
+        if (this.files.has(file)) continue
+        this.files.set(file, {
+          parser,
+          size: Number(size) || 0,
+          mtimeMs: Number(mtimeMs) || 0,
+          sidecarsSig: typeof sidecarsSig === 'string' ? sidecarsSig : '',
+          signature: typeof signature === 'string' ? signature : undefined,
+          state: state && typeof state === 'object' ? state : {},
+          records,
+          lastParsedAt: savedAt,
+          fromCache: true,
+        })
+        restored++
+      }
+      this._cacheLoaded = restored > 0
+      return this._cacheLoaded
+    } catch {
+      return false
+    }
+  }
+
+  _serializeCachePayload() {
+    const files = []
+    for (const [file, entry] of this.files.entries()) {
+      if (!entry?.parser || entry.parser.network) continue
+      if (file.startsWith('poller:') || file.startsWith('bootstrap:') || file.startsWith('virtual:')) continue
+      if (entry.tail && entry.tail.length > 0) continue
+      if (entry.signature === undefined) continue
+      if (!Array.isArray(entry.records)) continue
+      files.push([
+        file,
+        entry.size || 0,
+        entry.mtimeMs || 0,
+        entry.sidecarsSig || '',
+        entry.signature ?? '',
+        entry.state && Object.keys(entry.state).length ? entry.state : null,
+        entry.records,
+      ])
+    }
+    return JSON.stringify({
+      version: PARSE_CACHE_VERSION,
+      savedAt: Date.now(),
+      codexLimits: exportCodexLimitsState(),
+      files,
+    })
+  }
+
+  scheduleCacheSave(delayMs = 30000) {
+    if (!this._cachePath || !this._cacheDirty) return
+    if (this._cacheSaveTimer) return
+    this._cacheSaveTimer = setTimeout(() => {
+      this._cacheSaveTimer = null
+      this.saveCache().catch(() => {})
+    }, Math.max(1000, delayMs))
+    this._cacheSaveTimer.unref?.()
+  }
+
+  async saveCache() {
+    if (!this._cachePath || !this._cacheDirty) return false
+    if (this._cacheSaving) return this._cacheSaving
+    this._cacheDirty = false
+    const payload = this._serializeCachePayload()
+    this._cacheSaving = (async () => {
+      try {
+        const gz = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 1 })
+        await fsp.mkdir(path.dirname(this._cachePath), { recursive: true })
+        const tmpPath = `${this._cachePath}.${process.pid}.tmp`
+        await fsp.writeFile(tmpPath, gz)
+        try {
+          await fsp.rename(tmpPath, this._cachePath)
+        } catch {
+          await fsp.writeFile(this._cachePath, gz)
+          await fsp.unlink(tmpPath).catch(() => {})
+        }
+        return true
+      } catch {
+        this._cacheDirty = true
+        return false
+      } finally {
+        this._cacheSaving = null
+        if (this._cacheDirty) this.scheduleCacheSave()
+      }
+    })()
+    return this._cacheSaving
+  }
+
+  saveCacheSync() {
+    if (this._cacheSaveTimer) {
+      clearTimeout(this._cacheSaveTimer)
+      this._cacheSaveTimer = null
+    }
+    if (!this._cachePath || !this._cacheDirty) return false
+    try {
+      const payload = this._serializeCachePayload()
+      const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'), { level: 1 })
+      fs.mkdirSync(path.dirname(this._cachePath), { recursive: true })
+      const tmpPath = `${this._cachePath}.${process.pid}.tmp`
+      fs.writeFileSync(tmpPath, gz)
+      try {
+        fs.renameSync(tmpPath, this._cachePath)
+      } catch {
+        fs.writeFileSync(this._cachePath, gz)
+        try { fs.unlinkSync(tmpPath) } catch {}
+      }
+      this._cacheDirty = false
+      return true
+    } catch {
+      return false
+    }
   }
 
   // Replaces the active poller set (called by index.js after any LiteLLM
@@ -100,14 +245,20 @@ export class Store extends EventEmitter {
     }
   }
 
-  async _ingestFile(file, { force = false, fullSignature = true } = {}) {
+  async _ingestFile(
+    file,
+    { force = false, fullSignature = true, forceSignature = false, existingSidecars = null, honorCooldown = false } = {}
+  ) {
     const parser = this.parserFor(file)
     if (!parser) return false
     let stat
     try {
       stat = await fsp.stat(file)
     } catch {
-      return this.files.delete(file)
+      const prev = this.files.get(file)
+      const deleted = this.files.delete(file)
+      if (deleted) this._cacheDirty = true
+      return Boolean(deleted && prev?.records?.length)
     }
     if (!stat.isFile()) return false
 
@@ -116,9 +267,24 @@ export class Store extends EventEmitter {
       entry = { parser, size: 0, mtimeMs: 0, state: {}, records: [] }
       this.files.set(file, entry)
     }
+    if (
+      honorCooldown &&
+      !force &&
+      parser.kind === 'path' &&
+      !parser.network &&
+      entry.size >= LARGE_WATCH_BYTES &&
+      entry.lastParsedAt &&
+      Date.now() - entry.lastParsedAt < LARGE_WATCH_COOLDOWN_MS
+    ) {
+      return false
+    }
     const sidecars = await Promise.all((parser.sidecars || []).map(async (suffix) => {
+      const sidePath = file + suffix
+      if (existingSidecars && !existingSidecars.has(sidePath)) {
+        return `${suffix}:missing`
+      }
       try {
-        const s = await fsp.stat(file + suffix)
+        const s = await fsp.stat(sidePath)
         return `${suffix}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`
       } catch (err) {
         if (err.code !== 'ENOENT') throw err
@@ -127,40 +293,65 @@ export class Store extends EventEmitter {
     }))
     const sidecarsSig = sidecars.join('|')
     const hasLiveSidecar = sidecars.some((s) => !s.endsWith(':missing'))
-    // Skip opening hundreds of old, untouched SQLite DBs on every 5s sweep:
-    // active files (WAL/journal present, stat moved, or modified in last 24h)
-    // still check headers every 5s, while cold historical DBs check every ~60s.
+    const hasWal = !sidecars.some((s) => s === '-wal:missing')
+    // Skip opening thousands of old, untouched SQLite DBs on routine sweeps:
+    // files with a live WAL/journal or moved stat ALWAYS check; otherwise check
+    // headers within 15m on routine sweeps, within 24h on periodic full sweeps,
+    // and across all files only on explicit forceSignature (manual Refresh).
+    const ageMs = Date.now() - stat.mtimeMs
+    const sigWindow = fullSignature ? COLD_FULL_SIG_WINDOW_MS : RECENT_SIG_WINDOW_MS
     if (
       !force &&
-      !fullSignature &&
+      !forceSignature &&
       entry.signature !== undefined &&
       stat.mtimeMs === entry.mtimeMs &&
       stat.size === entry.size &&
       sidecarsSig === entry.sidecarsSig &&
       !hasLiveSidecar &&
-      Date.now() - stat.mtimeMs > RECENT_SIG_WINDOW_MS
+      ageMs > sigWindow
     ) {
       return false
     }
-    const signature = sidecarsSig + (parser.signature ? await parser.signature(file) : '')
+    const signature = sidecarsSig + (parser.signature ? await parser.signature(file, { hasWal }) : '')
     if (!force && stat.mtimeMs === entry.mtimeMs && stat.size === entry.size && signature === entry.signature) return false
 
+    const prevRecords = entry.records
+    const beforeCodexLimits = parser === codex ? exportCodexLimitsState() : null
+    let recordsChanged = true
     try {
       if (parser.kind === 'json') {
         const text = await fsp.readFile(file, 'utf8')
-        entry.records = parser.parseFile(text, file)
+        const nextRecords = parser.parseFile(text, file)
+        if (recordsEqual(prevRecords, nextRecords)) {
+          recordsChanged = false
+        } else {
+          entry.records = nextRecords
+        }
       } else if (parser.kind === 'binary') {
-        // whole-file binary formats (Antigravity SQLite): re-parse on change
         const buf = await fsp.readFile(file)
-        entry.records = await parser.parseFile(buf, file)
+        const nextRecords = await parser.parseFile(buf, file)
+        if (recordsEqual(prevRecords, nextRecords)) {
+          recordsChanged = false
+        } else {
+          entry.records = nextRecords
+        }
       } else if (parser.kind === 'path') {
         // File-backed parsers that need random/streamed access rather than a
-        // whole-file Buffer. Cursor's state.vscdb can grow well past 2 GiB.
-        entry.records = await parser.parseFile(file)
+        // whole-file Buffer. Cursor's state.vscdb can grow well past 2 GiB, and
+        // Antigravity DBs stream only needed B-tree pages.
+        const nextRecords = await parser.parseFile(file)
+        if (recordsEqual(prevRecords, nextRecords)) {
+          recordsChanged = false
+        } else {
+          entry.records = nextRecords
+        }
       } else {
         // jsonl: if the file shrank/rotated, restart from scratch
         let start = entry.size
+        let shrank = false
+        const prevLen = entry.records.length
         if (stat.size < entry.size) {
+          shrank = prevLen > 0
           entry.records = []
           entry.state = {}
           entry.tail = null
@@ -168,11 +359,11 @@ export class Store extends EventEmitter {
         }
         if (stat.size > start) {
           const chunk = await readRange(file, start, stat.size)
-          const bytes = Buffer.concat([entry.tail || Buffer.alloc(0), chunk])
+          const bytes = entry.tail?.length ? Buffer.concat([entry.tail, chunk]) : chunk
           const end = bytes.lastIndexOf(10)
           // Keep incomplete JSON AND split UTF-8 bytes until the writer appends
           // the newline. Advancing the offset used to silently lose that turn.
-          entry.tail = Buffer.from(bytes.subarray(end + 1))
+          entry.tail = end + 1 < bytes.length ? Buffer.from(bytes.subarray(end + 1)) : null
           const lines = end < 0 ? [] : bytes.subarray(0, end).toString('utf8').split('\n')
           for (const line of lines) {
             if (!line.trim()) continue
@@ -180,8 +371,11 @@ export class Store extends EventEmitter {
             if (rec) entry.records.push(rec)
           }
         }
+        const limitsChanged = parser === codex && exportCodexLimitsState() !== beforeCodexLimits
+        recordsChanged = shrank || entry.records.length !== prevLen || limitsChanged
       }
       entry.lastError = null
+      entry.fromCache = false
       if (parser.network) this.files.delete(`bootstrap:${parser.cli}`)
     } catch (err) {
       // A broken/oversized source must not abort scanAll(): that used to stop
@@ -196,7 +390,8 @@ export class Store extends EventEmitter {
     entry.sidecarsSig = sidecarsSig
     entry.signature = signature
     entry.lastParsedAt = Date.now()
-    return true
+    if (!parser.network) this._cacheDirty = true
+    return recordsChanged
   }
 
   // Runs every poller once and stores its full record set under a synthetic
@@ -246,16 +441,63 @@ export class Store extends EventEmitter {
   // Walks every root and re-ingests anything whose size or mtime moved.
   // Returns true if any file's records changed, so callers (the sweep timer in
   // start(), the tray's "refresh") can decide whether to emit an update.
-  async scanAll({ localOnly = false, fullSignature = true } = {}) {
+  async scanAll({
+    localOnly = false,
+    fullSignature = false,
+    forceSignature = false,
+    honorCooldown = false,
+    hotOnly = false,
+  } = {}) {
     let changed = false
+    const scannedParsers = new Set()
+    const seenFiles = new Set()
+    const now = Date.now()
     for (const parser of PARSERS) {
       if (localOnly && parser.network) continue
+      scannedParsers.add(parser)
+      const sidecarSuffixes = parser.sidecars || []
       for (const root of parser.roots) {
-        for (const file of await walk(root, parser.match)) {
-          if (await this.ingestFile(file, { fullSignature })) changed = true
-        }
+        const { files, existingSidecars } = await walk(root, parser.match, sidecarSuffixes)
+        if (!files.length) continue
+        for (const f of files) seenFiles.add(f)
+        // On routine 8s sweeps (`hotOnly`), avoid calling fsp.stat() on
+        // thousands of months-old untouched files: readdir already catches new
+        // files, deletions, and newly appeared WAL/journal sidecars, while
+        // fs.watch handles normal writes within ~400ms and a full stat sweep
+        // runs every ~64s. Always stat new files, live-sidecar files, Codex
+        // rollouts, and files modified within HOT_STAT_WINDOW_MS.
+        const targets =
+          hotOnly && !forceSignature && !fullSignature && !parser.network && parser !== codex
+            ? files.filter((file) => {
+                const entry = this.files.get(file)
+                if (!entry || entry.signature === undefined) return true
+                if (sidecarSuffixes.some((s) => existingSidecars?.has(file + s))) return true
+                if (entry.sidecarsSig && entry.sidecarsSig.split('|').some((s) => !s.endsWith(':missing'))) return true
+                return now - entry.mtimeMs <= HOT_STAT_WINDOW_MS
+              })
+            : files
+        if (!targets.length) continue
+        // Bounded concurrency accelerates cold scans and stat sweeps on SSDs
+        // without opening thousands of file descriptors at once.
+        const concurrency = parser.network ? 1 : SCAN_CONCURRENCY
+        await mapWithConcurrency(targets, concurrency, async (file) => {
+          if (await this.ingestFile(file, { fullSignature, forceSignature, existingSidecars, honorCooldown })) {
+            changed = true
+          }
+        })
       }
     }
+    // Prune deleted or stale cached files belonging to parsers we just walked.
+    for (const [key, entry] of [...this.files.entries()]) {
+      if (key.startsWith('poller:') || key.startsWith('bootstrap:') || key.startsWith('virtual:')) continue
+      if (!entry?.parser || !scannedParsers.has(entry.parser)) continue
+      if (!seenFiles.has(key)) {
+        this.files.delete(key)
+        if (!entry.parser.network) this._cacheDirty = true
+        if (entry.records?.length) changed = true
+      }
+    }
+    if (this._cacheDirty) this.scheduleCacheSave()
     return changed
   }
 
@@ -277,7 +519,8 @@ export class Store extends EventEmitter {
       if (!parser.network) continue
       if (force) parser.forceRefresh?.()
       for (const root of parser.roots) {
-        for (const file of await walk(root, parser.match)) {
+        const { files } = await walk(root, parser.match)
+        for (const file of files) {
           const entry = this.files.get(file)
           const beforeRecords = entry?.records
           const beforeLen = Array.isArray(beforeRecords) ? beforeRecords.length : 0
@@ -730,7 +973,8 @@ export class Store extends EventEmitter {
     // Only local files are watched and swept in real time. Network-backed
     // parsers (Cursor) and remote proxy pollers (LiteLLM) are refreshed by the
     // main process on app open, once per hour, and on manual refresh.
-    await this.scanAllLocal()
+    await this.scanAllLocal({ fullSignature: false })
+    if (this._cacheDirty) this.scheduleCacheSave(2000)
     // Stat-sweep fallback for writers the fs-event path goes deaf on. Codex
     // holds its rollout file open for the whole session and appends without
     // the mtime ever changing: the OS event does fire, but chokidar stats the
@@ -746,7 +990,10 @@ export class Store extends EventEmitter {
       try {
         this._sweepCount++
         const fullSignature = this._sweepCount % FULL_SIG_EVERY_SWEEPS === 0
-        if (await this.scanAllLocal({ fullSignature })) this.emit('update', this.snapshot())
+        const hotOnly = !fullSignature && this._sweepCount % FULL_STAT_EVERY_SWEEPS !== 0
+        if (await this.scanAllLocal({ fullSignature, honorCooldown: true, hotOnly })) {
+          this.emit('update', this.snapshot())
+        }
       } catch (err) {
         console.warn('local sweep failed:', err?.message || err)
       } finally {
@@ -754,21 +1001,43 @@ export class Store extends EventEmitter {
       }
     }, SWEEP_MS)
     this._pollTimers.push(sweepTimer)
-    const chokidar = (await import('chokidar')).default
+
+    // Prefer Node's native recursive fs.watch (single OS ReadDirectoryChangesW
+    // handle on Windows / FSEvents on macOS -> ~1ms startup, ~0% idle CPU vs
+    // chokidar indexing 10k+ files and burning ~67% CPU on Windows). Fall back
+    // to chokidar only on platforms/kernels lacking recursive fs.watch.
     const roots = [...new Set(PARSERS.filter((p) => !p.network).flatMap((p) => p.roots))]
+    const onWatchFile = (file) => {
+      const base = file.replace(/-(wal|journal)$/, '')
+      const parser = this.parserFor(base)
+      if (parser && !parser.network) this._queueRescan(base)
+    }
+    let chokidarMod = null
     for (const root of roots) {
       if (!fs.existsSync(root)) continue
-      const watcher = chokidar.watch(root, {
-        ignoreInitial: true,
-        awaitWriteFinish: { stabilityThreshold: 250, pollInterval: 50 },
-      })
-      const onChange = (file) => {
-        const base = file.replace(/-(wal|journal)$/, '')
-        const parser = this.parserFor(base)
-        if (parser && !parser.network) this._queueRescan(base)
+      try {
+        const watcher = fs.watch(root, { recursive: true }, (_eventType, filename) => {
+          if (typeof filename !== 'string' || !filename) return
+          onWatchFile(path.join(root, filename))
+        })
+        watcher.on('error', (err) => {
+          console.warn(`fs.watch error for ${root}:`, err?.message || err)
+        })
+        this.watchers.push(watcher)
+      } catch {
+        if (!chokidarMod) chokidarMod = (await import('chokidar')).default
+        const watcher = chokidarMod.watch(root, {
+          ignoreInitial: true,
+          ignored: (filePath, stats) => {
+            if (!stats?.isFile()) return false
+            const base = filePath.replace(/-(wal|journal)$/, '')
+            const p = this.parserFor(base)
+            return !p || Boolean(p.network)
+          },
+        })
+        watcher.on('add', onWatchFile).on('change', onWatchFile).on('unlink', onWatchFile)
+        this.watchers.push(watcher)
       }
-      watcher.on('add', onChange).on('change', onChange).on('unlink', onChange)
-      this.watchers.push(watcher)
     }
     this.emit('update', this.snapshot())
   }
@@ -814,6 +1083,7 @@ export class Store extends EventEmitter {
           changed = (await this.ingestFile(f)) || changed
         }
         if (changed) this.emit('update', this.snapshot())
+        if (this._cacheDirty) this.scheduleCacheSave()
         if (deferred.length) {
           const hadImmediate = this._pending.size > 0
           for (const f of deferred) this._pending.add(f)
@@ -838,6 +1108,10 @@ export class Store extends EventEmitter {
   async stop() {
     clearTimeout(this._scanTimer)
     this._scanTimer = null
+    if (this._cacheSaveTimer) {
+      clearTimeout(this._cacheSaveTimer)
+      this._cacheSaveTimer = null
+    }
     if (this._pending) this._pending.clear()
     for (const w of this.watchers) await w.close()
     this.watchers = []
@@ -1004,18 +1278,75 @@ function findRoot(file, roots) {
   return best
 }
 
-function readRange(file, start, end) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    fs.createReadStream(file, { start, end: end - 1 })
-      .on('data', (c) => chunks.push(c))
-      .on('end', () => resolve(Buffer.concat(chunks)))
-      .on('error', reject)
-  })
+function recordsEqual(a, b) {
+  if (a === b) return true
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]
+    const y = b[i]
+    if (
+      x.cli !== y.cli ||
+      x.ts !== y.ts ||
+      x.model !== y.model ||
+      x.sessionId !== y.sessionId ||
+      x.project !== y.project ||
+      x.total !== y.total ||
+      x.input !== y.input ||
+      x.output !== y.output ||
+      x.cacheRead !== y.cacheRead ||
+      x.cacheCreate !== y.cacheCreate ||
+      x.reasoning !== y.reasoning ||
+      x.reasoningIncludedInOutput !== y.reasoningIncludedInOutput ||
+      x.cost !== y.cost ||
+      x.turns !== y.turns ||
+      x.dedupKey !== y.dedupKey ||
+      x.root !== y.root
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
-async function walk(root, match) {
-  const out = []
+async function mapWithConcurrency(items, concurrency, fn) {
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  if (limit === 1) {
+    for (const item of items) await fn(item)
+    return
+  }
+  let idx = 0
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (idx < items.length) {
+        const cur = items[idx++]
+        await fn(cur)
+      }
+    })
+  )
+}
+
+async function readRange(file, start, end) {
+  if (start === 0) return fsp.readFile(file)
+  const len = end - start
+  if (len <= 0) return Buffer.alloc(0)
+  const handle = await fsp.open(file, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(len)
+    let off = 0
+    while (off < len) {
+      const { bytesRead } = await handle.read(buf, off, len - off, start + off)
+      if (!bytesRead) break
+      off += bytesRead
+    }
+    return off === len ? buf : buf.subarray(0, off)
+  } finally {
+    await handle.close()
+  }
+}
+
+async function walk(root, match, sidecarSuffixes = []) {
+  const files = []
+  const existingSidecars = sidecarSuffixes.length ? new Set() : null
   async function rec(dir) {
     let entries
     try {
@@ -1026,9 +1357,12 @@ async function walk(root, match) {
     for (const e of entries) {
       const full = path.join(dir, e.name)
       if (e.isDirectory()) await rec(full)
-      else if (match(full)) out.push(full)
+      else if (match(full)) files.push(full)
+      else if (existingSidecars && sidecarSuffixes.some((s) => e.name.endsWith(s))) {
+        existingSidecars.add(full)
+      }
     }
   }
   await rec(root)
-  return out
+  return { files, existingSidecars }
 }

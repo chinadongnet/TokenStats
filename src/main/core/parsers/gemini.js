@@ -53,6 +53,7 @@ export const geminiJsonl = {
   kind: 'jsonl',
   match: (file) => isChat(file) && file.endsWith('.jsonl'),
   parseLine(line, _state, file) {
+    if (!line.includes('"gemini"') || !line.includes('"tokens"')) return null
     let obj
     try {
       obj = JSON.parse(line)

@@ -68,9 +68,10 @@ async function stamp(file) {
   }
 }
 
-export async function sqliteSignature(file) {
+export async function sqliteSignature(file, { hasWal } = {}) {
+  const targets = hasWal === false ? [[file, 100]] : [[file, 100], [file + '-wal', 32]]
   const headers = []
-  for (const [target, length] of [[file, 100], [file + '-wal', 32]]) {
+  for (const [target, length] of targets) {
     let handle
     try {
       handle = await fsp.open(target, 'r')
@@ -84,6 +85,7 @@ export async function sqliteSignature(file) {
       await handle?.close()
     }
   }
+  if (hasWal === false) headers.push('missing')
   // SQLite's change counter and WAL salts move even when a Windows writer
   // keeps the file open and its last-write timestamp remains frozen.
   return headers.join(':')

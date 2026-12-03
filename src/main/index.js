@@ -173,7 +173,11 @@ async function init() {
     logMainError('db.open', e)
   }
 
-  store = new Store()
+  const parseCachePath = process.env.AIMON_DB_PATH
+    ? `${process.env.AIMON_DB_PATH}.parse-cache.gz`
+    : path.join(CONFIG_DIR, 'parse-cache.v1.gz')
+  store = new Store({ cachePath: parseCachePath })
+  await store.loadCache()
   if (db) {
     store.seedHistory('agy', db.agyHistory())
     const legacyRows = db.hourlySince(0).filter((r) => r.cli === 'cursor')
@@ -260,7 +264,7 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('devices:refresh', async () => {
     if (!db) return null
-    if (store) await store.scanAllLocal()
+    if (store) await store.scanAllLocal({ forceSignature: true })
     await triggerCloudRefresh({ force: true })
     return db.getDeviceViewState()
   })
@@ -1254,7 +1258,7 @@ function createTray() {
         label: tray_t('refresh'),
         click: async () => {
           try {
-            if (store) await store.scanAllLocal()
+            if (store) await store.scanAllLocal({ forceSignature: true })
             await triggerCloudRefresh({ force: true })
           } catch (err) {
             logMainError('tray.refresh', err)
@@ -1398,6 +1402,11 @@ app.on('before-quit', async () => {
   if (agyMirrorWatched) {
     agyMirrorWatched = false
     try { fs.unwatchFile(AGY_MIRROR_PATH) } catch {}
+  }
+  try {
+    store?.saveCacheSync()
+  } catch (err) {
+    logMainError('before-quit.saveCacheSync', err)
   }
   try {
     db?.flushPersist()

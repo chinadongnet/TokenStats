@@ -25,6 +25,17 @@ import { CLI_ROOTS } from '../paths.js'
 
 let latestLimits = null // { ts, rate_limits }
 
+export function exportCodexLimitsState() {
+  return latestLimits
+}
+
+export function importCodexLimitsState(state) {
+  if (!state || typeof state !== 'object' || !state.rate_limits) return
+  if (!latestLimits || (Number(state.ts) || 0) >= (Number(latestLimits.ts) || 0)) {
+    latestLimits = state
+  }
+}
+
 function windowLabel(min) {
   if (!min || min <= 0) return '?'
   if (min === 300) return '5h'
@@ -76,6 +87,14 @@ export const codex = {
   match: (file) => path.basename(file).startsWith('rollout-') && file.endsWith('.jsonl'),
 
   parseLine(line, state, file) {
+    // Skip tool outputs / user messages without running JSON.parse.
+    if (
+      !line.includes('"token_count"') &&
+      !line.includes('"session_meta"') &&
+      !line.includes('"turn_context"')
+    ) {
+      return null
+    }
     let obj
     try {
       obj = JSON.parse(line)

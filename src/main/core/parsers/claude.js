@@ -21,6 +21,10 @@ export const claude = {
 
   // Parse a single JSONL line. `state` persists per-file (unused for Claude).
   parseLine(line, _state, file) {
+    // Fast pre-filter: ~85-90% of Claude JSONL lines are user prompts, tool
+    // results, or progress snapshots (often multi-MB). Skip JSON.parse unless
+    // the raw line can possibly be an assistant message with usage.
+    if (!line.includes('"assistant"') || !line.includes('"usage"')) return null
     let obj
     try {
       obj = JSON.parse(line)

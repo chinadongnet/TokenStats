@@ -140,6 +140,8 @@ try {
   await store.ingestFile(sharedDesktopCopy)
   reingestDb.ingest(store.dedupedRecords())
   store.seedHistory('agy', reingestDb.agyHistory())
+  sqlite.close()
+  sqlite = null
   await fsp.rm(agyFile, { force: true })
   await store.ingestFile(agyFile)
   await fsp.rm(duplicate, { force: true })
