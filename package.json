@@ -12,6 +12,7 @@
     "start": "electron-vite preview",
     "test:cursor": "node scripts/test-cursor-parser.mjs",
     "test:live": "node scripts/test-live-sources.mjs",
+    "test:perf": "node scripts/test-perf-cache.mjs",
     "test:parsers": "node scripts/test-parsers.mjs",
     "test:scopes": "node scripts/test-scopes.mjs",
     "test:subscriptions": "node scripts/test-subscriptions.mjs",
