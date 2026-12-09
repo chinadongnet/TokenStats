@@ -19,6 +19,7 @@ const { parseAgyQuota, supportsAgyQuotaJson } = await import('../src/main/core/a
 const store = new Store()
 let sqlite
 const originalFetch = globalThis.fetch
+const originalTz = process.env.TZ
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const varint = (n) => {
   const out = []
@@ -352,8 +353,218 @@ try {
   assert.deepEqual(capturedBody.pruneClis, [`litellm:${prov.id}`])
   assert.deepEqual(archDb2.getCloudSync().pendingPruneClis, [])
 
-  console.log('JSONL boundaries, concurrent ingestion, WAL validation, Opus/API CSV, local CLI archiving, cloud pruneClis, archive and backoff: ok')
+  // Cross-timezone / DST offline deletion with restored parse cache:
+  // Reconcile already-archived session & dedupKey parts before rebucketing
+  // deleted cached files so fractional-hour timezone shifts (e.g. UTC ->
+  // Asia/Kolkata +05:30, Asia/Kathmandu +05:45) and DST fall-back never double-
+  // count, stale caches never shrink fresher DB history, and multi-hour parts
+  // + sibling sessions survive intact.
+  const tzDbPath = path.join(root, 'tz-arch.sqlite')
+  const tzCachePath = path.join(root, 'tz-parse-cache.gz')
+  const cxTzSingle = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-tz-single.jsonl')
+  const cxTzSib = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-tz-sib.jsonl')
+  const cxTzMulti = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-tz-multi.jsonl')
+  const cxTzStale = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-tz-stale.jsonl')
+  const cxTzFresh = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-tz-fresh.jsonl')
+  const claudeTz = path.join(claudeProj, 'sess-tz-claude.jsonl')
+
+  process.env.TZ = 'UTC'
+  await fsp.writeFile(cxTzSingle, cxMeta('cx-tz-1', 'gpt-5') + cxTurn('2026-09-12T15:40:00Z', 100))
+  await fsp.writeFile(cxTzSib, cxMeta('cx-tz-sib', 'gpt-5') + cxTurn('2026-09-12T15:10:00Z', 200))
+  await fsp.writeFile(
+    cxTzMulti,
+    cxMeta('cx-tz-multi', 'gpt-5-codex') +
+      cxTurn('2026-09-12T15:10:00Z', 100) +
+      cxTurn('2026-09-12T15:40:00Z', 250) +
+      cxTurn('2026-09-12T16:10:00Z', 450) +
+      cxTurn('2026-09-12T18:40:00Z', 750)
+  )
+  await fsp.writeFile(cxTzStale, cxMeta('cx-tz-stale', 'gpt-5-mini') + cxTurn('2026-09-12T15:40:00Z', 100))
+  await fsp.writeFile(cxTzFresh, cxMeta('cx-tz-fresh', 'gpt-5-nano') + cxTurn('2026-09-12T15:40:00Z', 100))
+  await fsp.writeFile(claudeTz, claudeLine('2026-09-12T15:40:00Z', 'm-tz-1', 'r-tz-1', 60, 40))
+
+  const tzDb1 = await new UsageDb({ dbPath: tzDbPath }).open()
+  const tzStore1 = new Store({ cachePath: tzCachePath })
+  for (const cli of ARCHIVED_LOCAL_CLIS) tzStore1.seedHistory(cli, tzDb1.cliHistory(cli))
+  await tzStore1.scanAllLocal()
+  // Delete sibling during UTC run so it lives ONLY in DB history (not parse cache)
+  await fsp.rm(cxTzSib, { force: true })
+  await tzStore1.scanAllLocal()
+  // Persist DB before cxTzFresh grows (DB has 100 for cxTzFresh)
+  tzDb1.ingest(tzStore1.dedupedRecords())
+  // Grow cxTzFresh and save parse cache BEFORE cxTzStale grows (cache has 150 fresh, 100 stale)
+  await fsp.appendFile(cxTzFresh, cxTurn('2026-09-12T15:50:00Z', 150))
+  await tzStore1.ingestFile(cxTzFresh)
+  tzStore1._cacheDirty = true
+  await tzStore1.saveCache()
+  // Now grow cxTzStale and persist ONLY to DB (DB has 150 stale, while cache still has 100)
+  await fsp.appendFile(cxTzStale, cxTurn('2026-09-12T15:50:00Z', 150))
+  await tzStore1.ingestFile(cxTzStale)
+  // Keep DB at 100 for cxTzFresh so we verify fresher cache (150) wins too
+  const tz1Recs = tzStore1.dedupedRecords().filter((r) => !(r.model === 'gpt-5-nano' && r.ts === Date.parse('2026-09-12T15:50:00Z')))
+  tzDb1.ingest(tz1Recs)
+  tzDb1.close()
+
+  // Delete all files while app is stopped, then restart in Asia/Kolkata (+05:30)
+  for (const p of [cxTzSingle, cxTzMulti, cxTzStale, cxTzFresh, claudeTz]) {
+    await fsp.rm(p, { force: true })
+  }
+  process.env.TZ = 'Asia/Kolkata'
+  const tzDb2 = await new UsageDb({ dbPath: tzDbPath }).open()
+  const tzStore2 = new Store({ cachePath: tzCachePath })
+  assert.equal(await tzStore2.loadCache(), true)
+  for (const cli of ARCHIVED_LOCAL_CLIS) tzStore2.seedHistory(cli, tzDb2.cliHistory(cli))
+  await tzStore2.scanAllLocal()
+
+  const tzRecs2 = tzStore2.dedupedRecords()
+  const sumModel = (cli, model) => tzRecs2.filter((r) => r.cli === cli && r.model === model).reduce((n, r) => n + r.total, 0)
+  assert.equal(sumModel('codex', 'gpt-5'), 300, 'UTC->IST offline delete must reconcile cx-tz-1 (100) without duplicating and preserve sibling cx-tz-sib (200)')
+  const gpt5Hours = tzRecs2.filter((r) => r.cli === 'codex' && r.model === 'gpt-5').map((r) => [r.hour, r.total]).sort((a, b) => a[0] - b[0])
+  assert.deepEqual(gpt5Hours, [
+    [Date.parse('2026-09-12T15:00:00Z'), 200],
+    [Date.parse('2026-09-12T15:30:00Z'), 100],
+  ])
+  assert.equal(sumModel('codex', 'gpt-5-codex'), 750, 'multi-hour spanning session must retain all parts without double-counting after UTC->IST shift')
+  const multiHours = tzRecs2.filter((r) => r.cli === 'codex' && r.model === 'gpt-5-codex').map((r) => [r.hour, r.total]).sort((a, b) => a[0] - b[0])
+  assert.deepEqual(multiHours, [
+    [Date.parse('2026-09-12T14:30:00Z'), 100],
+    [Date.parse('2026-09-12T15:30:00Z'), 350],
+    [Date.parse('2026-09-12T18:30:00Z'), 300],
+  ])
+  assert.equal(sumModel('codex', 'gpt-5-mini'), 150, 'stale parse cache must keep fresher archived DB total (150) without shrinking or inflating')
+  assert.equal(sumModel('codex', 'gpt-5-nano'), 150, 'fresher parse cache must replace stale DB total (100 -> 150) at new IST bucket')
+  assert.equal(sumModel('claude', 'claude-opus-5'), 100, 'Claude per-message dedupKey must move cleanly to new IST bucket')
+  const claudeHistRows = tzStore2.history.get('claude')
+  assert.equal(claudeHistRows.length, 1, 'Claude history must not retain duplicate old-TZ row after move')
+  assert.equal(claudeHistRows[0].hour, Date.parse('2026-09-12T15:30:00Z'))
+
+  // Persist IST ingest and verify no inflation across a subsequent restart (even back in UTC)
+  tzDb2.ingest(tzRecs2)
+  assert.equal(tzDb2.hourlySince(0).filter((r) => r.cli === 'codex').reduce((n, r) => n + r.total, 0), 1350)
+  tzDb2.close()
+  process.env.TZ = 'UTC'
+  const tzDb3 = await new UsageDb({ dbPath: tzDbPath }).open()
+  const tzStore3 = new Store({ cachePath: tzCachePath })
+  assert.equal(await tzStore3.loadCache(), true) // simulate crash before cache flush in IST!
+  for (const cli of ARCHIVED_LOCAL_CLIS) tzStore3.seedHistory(cli, tzDb3.cliHistory(cli))
+  await tzStore3.scanAllLocal()
+  assert.equal(
+    tzStore3.dedupedRecords().filter((r) => r.cli === 'codex').reduce((n, r) => n + r.total, 0),
+    1350,
+    'restarting back in UTC with unflushed parse cache must stay at 1350 (no inflation)'
+  )
+  tzDb3.close()
+
+  // Legacy rooted history without minTs/maxTs + disjoint multi-hour part sharing sessionId
+  process.env.TZ = 'Asia/Kolkata'
+  const legacyStore = new Store()
+  legacyStore.seedHistory('codex', [
+    {
+      hour: Date.parse('2026-09-12T10:00:00Z'),
+      cli: 'codex',
+      root: process.env.AIMON_CODEX_ROOT,
+      model: 'gpt-5',
+      input: 280,
+      output: 20,
+      cacheRead: 0,
+      cacheCreate: 0,
+      reasoning: 0,
+      total: 300,
+      turns: 1,
+      parts: [{ dedupKey: 'session:codex:cx-leg', input: 280, output: 20, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 300, turns: 1 }],
+    },
+    {
+      hour: Date.parse('2026-09-12T15:00:00Z'),
+      cli: 'codex',
+      root: process.env.AIMON_CODEX_ROOT,
+      model: 'gpt-5',
+      input: 80,
+      output: 20,
+      cacheRead: 0,
+      cacheCreate: 0,
+      reasoning: 0,
+      total: 100,
+      turns: 1,
+      parts: [{ dedupKey: 'session:codex:cx-leg', input: 80, output: 20, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, turns: 1 }],
+    },
+  ])
+  const legFile = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-leg.jsonl')
+  const codexParser = legacyStore.parserFor(legFile)
+  legacyStore._archiveDeletedEntry(legFile, {
+    parser: codexParser,
+    fromCache: true,
+    records: [{ cli: 'codex', ts: Date.parse('2026-09-12T15:40:00Z'), model: 'gpt-5', sessionId: 'cx-leg', input: 80, output: 20, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, turns: 1 }],
+  })
+  assert.deepEqual(
+    legacyStore.dedupedRecords().map((r) => [r.hour, r.total]).sort((a, b) => a[0] - b[0]),
+    [
+      [Date.parse('2026-09-12T10:00:00Z'), 300],
+      [Date.parse('2026-09-12T15:30:00Z'), 100],
+    ],
+    'legacy history without minTs/maxTs must reconcile overlapping hour while keeping disjoint multi-hour part'
+  )
+
+  // Legacy unrooted fallback row (first upgrade) + cached delete across fractional TZ shift
+  const unrootedStore = new Store()
+  unrootedStore.seedHistory('codex', [
+    {
+      hour: Date.parse('2026-09-12T15:00:00Z'),
+      cli: 'codex',
+      model: 'gpt-5',
+      input: 80,
+      output: 20,
+      cacheRead: 0,
+      cacheCreate: 0,
+      reasoning: 0,
+      total: 100,
+      turns: 1,
+    },
+  ])
+  unrootedStore._archiveDeletedEntry(legFile, {
+    parser: codexParser,
+    fromCache: true,
+    records: [{ cli: 'codex', ts: Date.parse('2026-09-12T15:40:00Z'), model: 'gpt-5', sessionId: 'cx-unr', input: 80, output: 20, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 100, turns: 1 }],
+  })
+  assert.equal(unrootedStore.dedupedRecords().reduce((n, r) => n + r.total, 0), 100, 'unrooted legacy row must not double-count cached delete across UTC->IST shift')
+
+  // DST fall-back transition: America/New_York repeated 01:xx hour (05:30Z + 06:30Z -> 05:00Z) restarted in UTC
+  const dstDbPath = path.join(root, 'dst-arch.sqlite')
+  const dstCachePath = path.join(root, 'dst-parse-cache.gz')
+  const cxDst = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-dst.jsonl')
+  process.env.TZ = 'America/New_York'
+  await fsp.writeFile(
+    cxDst,
+    cxMeta('cx-dst-1', 'gpt-5') +
+      cxTurn('2026-11-01T05:30:00Z', 100) +
+      cxTurn('2026-11-01T06:30:00Z', 300)
+  )
+  const dstDb1 = await new UsageDb({ dbPath: dstDbPath }).open()
+  const dstStore1 = new Store({ cachePath: dstCachePath })
+  for (const cli of ARCHIVED_LOCAL_CLIS) dstStore1.seedHistory(cli, dstDb1.cliHistory(cli))
+  await dstStore1.scanAllLocal()
+  dstDb1.ingest(dstStore1.dedupedRecords())
+  dstStore1._cacheDirty = true
+  await dstStore1.saveCache()
+  dstDb1.close()
+  await fsp.rm(cxDst, { force: true })
+
+  process.env.TZ = 'UTC'
+  const dstDb2 = await new UsageDb({ dbPath: dstDbPath }).open()
+  const dstStore2 = new Store({ cachePath: dstCachePath })
+  await dstStore2.loadCache()
+  for (const cli of ARCHIVED_LOCAL_CLIS) dstStore2.seedHistory(cli, dstDb2.cliHistory(cli))
+  await dstStore2.scanAllLocal()
+  const dstHours = dstStore2.dedupedRecords().filter((r) => r.cli === 'codex').map((r) => [r.hour, r.total]).sort((a, b) => a[0] - b[0])
+  assert.deepEqual(dstHours, [
+    [Date.parse('2026-11-01T05:00:00Z'), 100],
+    [Date.parse('2026-11-01T06:00:00Z'), 200],
+  ], 'DST fall-back archived session must reconcile cleanly when restarted in UTC')
+  dstDb2.close()
+
+  console.log('JSONL boundaries, concurrent ingestion, WAL validation, Opus/API CSV, local CLI archiving, timezone/DST archive reconciliation, cloud pruneClis, archive and backoff: ok')
 } finally {
+  if (originalTz === undefined) delete process.env.TZ
+  else process.env.TZ = originalTz
   globalThis.fetch = originalFetch
   await store.stop()
   sqlite?.close()

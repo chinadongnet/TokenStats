@@ -557,6 +557,7 @@ export class UsageDb {
               reasoning: r.reasoning,
               total: r.total,
               turns,
+              ...(Number.isFinite(r.ts) ? { minTs: r.ts, maxTs: r.ts } : {}),
             })
           } else {
             appendArchivePart(rb, {
@@ -3086,6 +3087,9 @@ const FALLBACK_MAX_AGE_MS = 30 * 24 * 3600 * 1000
 function appendArchivePart(rb, part) {
   if (!part) return
   const key = part.dedupKey || null
+  const isSession = typeof key === 'string' && key.startsWith('session:')
+  const hasMin = isSession && Number.isFinite(part.minTs)
+  const hasMax = isSession && Number.isFinite(part.maxTs)
   const entry = {
     dedupKey: key,
     input: part.input || 0,
@@ -3095,6 +3099,8 @@ function appendArchivePart(rb, part) {
     reasoning: part.reasoning || 0,
     total: part.total || 0,
     turns: part.turns || 1,
+    ...(hasMin ? { minTs: part.minTs } : {}),
+    ...(hasMax ? { maxTs: part.maxTs } : {}),
   }
   if (!key) {
     rb.parts.push(entry)
@@ -3106,7 +3112,7 @@ function appendArchivePart(rb, part) {
     rb.parts.push(entry)
     return
   }
-  if (key.startsWith('session:') || key.startsWith('history:')) {
+  if (isSession || key.startsWith('history:')) {
     existing.input += entry.input
     existing.output += entry.output
     existing.cacheRead += entry.cacheRead
@@ -3114,6 +3120,10 @@ function appendArchivePart(rb, part) {
     existing.reasoning += entry.reasoning
     existing.total += entry.total
     existing.turns += entry.turns
+    if (isSession) {
+      if (hasMin) existing.minTs = Number.isFinite(existing.minTs) ? Math.min(existing.minTs, entry.minTs) : entry.minTs
+      if (hasMax) existing.maxTs = Number.isFinite(existing.maxTs) ? Math.max(existing.maxTs, entry.maxTs) : entry.maxTs
+    }
   }
 }
 
