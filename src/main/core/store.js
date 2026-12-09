@@ -216,13 +216,18 @@ export class Store extends EventEmitter {
   }
 
   seedHistory(cli, rows) {
-    // AGY can prune old conversation databases. Preserve older hourly totals
-    // from the installed client while current on-disk usage stays authoritative.
+    // Local CLIs (Claude Code, Codex, Gemini, AGY) can prune or lose old
+    // transcript files. Preserve older hourly totals from the local DB while
+    // current on-disk usage stays authoritative. Drop cached `cost` on local
+    // CLIs so partial-hour `sumParts()` / `subtractLive()` slices and pricing
+    // updates are always estimated from exact remaining token components.
+    const isLocalEstimated = typeof cli === 'string' && !cli.startsWith('litellm:')
     this.history.set(
       cli,
-      rows.map((r) => ({
+      (rows || []).map((r) => ({
         ...r,
-        ...(cli === 'agy' ? { cost: undefined, reasoningIncludedInOutput: true } : {}),
+        ...(isLocalEstimated ? { cost: undefined } : {}),
+        ...(cli === 'agy' ? { reasoningIncludedInOutput: true } : {}),
         ts: r.hour,
         root: r.root ? norm(r.root) : null,
         sessionId: 'archived',
@@ -230,6 +235,380 @@ export class Store extends EventEmitter {
         dedupKey: `history:${cli}:${r.root ? norm(r.root) : 'default'}:${r.hour}:${r.model}`,
       }))
     )
+  }
+
+  // Fold a just-deleted file's deduplicated records into `this.history` so
+  // files created/updated and removed during the SAME app run (without a
+  // restart) are preserved immediately instead of being wiped by the next
+  // ingest. Reconciles overlapping already-archived parts across timezone
+  // offset / DST changes (e.g. UTC -> Asia/Kolkata fractional-hour rebucketing)
+  // while keeping legitimate multi-hour session parts intact. Only active for
+  // CLIs opted into history tracking via seedHistory().
+  _archiveDeletedEntry(file, entry) {
+    const cli = entry?.parser?.cli
+    if (!cli || entry.parser?.network || !this.history.has(cli)) return false
+    const rawRecs = Array.isArray(entry.records) ? entry.records : []
+    if (!rawRecs.length) return false
+    const uniqueRecs = dedupe(rawRecs)
+    if (!uniqueRecs.length) return false
+
+    const root = findRoot(file, entry.parser?.roots)
+    const normRoot = root ? norm(root) : null
+    const isLocalEstimated = !cli.startsWith('litellm:')
+    const allowMisalignedUnrooted = Boolean(entry.fromCache)
+
+    const sessionGroups = new Map() // `${pKey}|${model}` -> { pKey, model, buckets: Map<hour, ...> }
+    const otherGroups = new Map() // `${hour}|${model}` -> { hour, model, parts: Map<pKey, ...> }
+    for (const r of uniqueRecs) {
+      if (!r || r.cli !== cli) continue
+      const hour = hourStartLocal(r.ts)
+      const model = r.model || cli
+      const turns = r.turns || 1
+      const pKey =
+        r.dedupKey ||
+        (r.sessionId && r.sessionId !== 'archived'
+          ? `session:${cli}:${r.sessionId}`
+          : `history:${cli}:${normRoot || 'default'}:${hour}:${model}`)
+      const recPart = {
+        dedupKey: pKey,
+        input: r.input || 0,
+        output: r.output || 0,
+        cacheRead: r.cacheRead || 0,
+        cacheCreate: r.cacheCreate || 0,
+        reasoning: r.reasoning || 0,
+        total: r.total || 0,
+        turns,
+      }
+      const rawItem = { ts: r.ts, hour, ...recPart }
+      if (pKey.startsWith('session:')) {
+        const sKey = `${pKey}|${model}`
+        let sg = sessionGroups.get(sKey)
+        if (!sg) {
+          sg = { pKey, model, buckets: new Map() }
+          sessionGroups.set(sKey, sg)
+        }
+        let b = sg.buckets.get(hour)
+        if (!b) {
+          b = {
+            hour,
+            part: {
+              ...recPart,
+              ...(Number.isFinite(r.ts) ? { minTs: r.ts, maxTs: r.ts } : {}),
+            },
+            timestamps: Number.isFinite(r.ts) ? [r.ts] : [],
+            records: [rawItem],
+          }
+          sg.buckets.set(hour, b)
+        } else {
+          addPartTotals(b.part, recPart)
+          if (Number.isFinite(r.ts)) {
+            b.part.minTs = Number.isFinite(b.part.minTs) ? Math.min(b.part.minTs, r.ts) : r.ts
+            b.part.maxTs = Number.isFinite(b.part.maxTs) ? Math.max(b.part.maxTs, r.ts) : r.ts
+            b.timestamps.push(r.ts)
+          }
+          b.records.push(rawItem)
+        }
+      } else {
+        const gKey = `${hour}|${model}`
+        let g = otherGroups.get(gKey)
+        if (!g) {
+          g = { hour, model, parts: new Map() }
+          otherGroups.set(gKey, g)
+        }
+        const prev = g.parts.get(pKey)
+        if (!prev) {
+          g.parts.set(pKey, { part: recPart, records: [rawItem] })
+        } else if (pKey.startsWith('history:')) {
+          addPartTotals(prev.part, recPart)
+          prev.records.push(rawItem)
+        }
+      }
+    }
+    if (!sessionGroups.size && !otherGroups.size) return false
+
+    const prevRows = this.history.get(cli) || []
+    const nextRows = prevRows.map((row) => ({
+      ...row,
+      ...(Array.isArray(row.parts) ? { parts: row.parts.map((p) => ({ ...p })) } : {}),
+    }))
+    const rowIdxByKey = new Map()
+    const dedupRowIdxs = new Map() // dedupKey -> number[] (within normRoot)
+    const sessionRowIdxs = new Map() // `${pKey}|${model}` -> number[] (within normRoot)
+    for (let i = 0; i < nextRows.length; i++) {
+      const row = nextRows[i]
+      if (row.root !== normRoot || !Array.isArray(row.parts)) continue
+      rowIdxByKey.set(`${row.hour}|${row.model}`, i)
+      const seenKeysInRow = new Set()
+      for (const p of row.parts) {
+        const key = p?.dedupKey
+        if (!key || seenKeysInRow.has(key)) continue
+        seenKeysInRow.add(key)
+        if (key.startsWith('session:')) {
+          const sk = `${key}|${row.model}`
+          const list = sessionRowIdxs.get(sk)
+          if (list) list.push(i)
+          else sessionRowIdxs.set(sk, [i])
+        } else if (!key.startsWith('history:')) {
+          const list = dedupRowIdxs.get(key)
+          if (list) list.push(i)
+          else dedupRowIdxs.set(key, [i])
+        }
+      }
+    }
+
+    let mutated = false
+    const removeKeyFromRow = (rowIdx, key) => {
+      const row = nextRows[rowIdx]
+      if (!row || !Array.isArray(row.parts)) return false
+      const kept = row.parts.filter((p) => p?.dedupKey !== key)
+      if (kept.length === row.parts.length) return false
+      const recomputed = sumParts(row, kept)
+      nextRows[rowIdx] = recomputed
+      if (!recomputed) {
+        const rk = `${row.hour}|${row.model}`
+        if (rowIdxByKey.get(rk) === rowIdx) rowIdxByKey.delete(rk)
+      }
+      return true
+    }
+
+    const upsertPartInRow = (hour, model, part) => {
+      const rk = `${hour}|${model}`
+      const existingIdx = rowIdxByKey.get(rk)
+      if (existingIdx !== undefined && nextRows[existingIdx]) {
+        const row = nextRows[existingIdx]
+        const nextParts = row.parts.filter((p) => p?.dedupKey !== part.dedupKey)
+        if ((part.total || 0) > 0) nextParts.push({ ...part })
+        const recomputed = sumParts(row, nextParts)
+        nextRows[existingIdx] = recomputed
+        if (!recomputed) rowIdxByKey.delete(rk)
+        return Boolean((part.total || 0) > 0 && recomputed)
+      }
+      if ((part.total || 0) <= 0) return false
+      const base = {
+        hour,
+        ts: hour,
+        cli,
+        root: normRoot,
+        model,
+        ...(isLocalEstimated ? { cost: undefined } : {}),
+        ...(cli === 'agy' ? { reasoningIncludedInOutput: true } : {}),
+        sessionId: 'archived',
+        project: cli,
+        dedupKey: `history:${cli}:${normRoot || 'default'}:${hour}:${model}`,
+      }
+      const summed = sumParts(base, [{ ...part }])
+      if (!summed) return false
+      rowIdxByKey.set(rk, nextRows.length)
+      nextRows.push(summed)
+      return true
+    }
+
+    // If a legacy unrooted fallback row exists for the same model, subtract
+    // only newly-archived amounts without shifting rowIdxByKey.
+    const subtractLegacyUnrooted = (model, items) => {
+      for (const item of items) {
+        if ((item.total || 0) <= 0) continue
+        let targetIdx = -1
+        for (let i = 0; i < nextRows.length; i++) {
+          const row = nextRows[i]
+          if (!row || row.root !== null || row.model !== model) continue
+          if (row.hour === item.hour) {
+            targetIdx = i
+            break
+          }
+        }
+        if (targetIdx === -1 && allowMisalignedUnrooted) {
+          for (let i = 0; i < nextRows.length; i++) {
+            const row = nextRows[i]
+            if (!row || row.root !== null || row.model !== model) continue
+            if (hourStartLocal(row.hour) !== row.hour && isArchivedHourOverlap(item.ts, row.hour, item.hour)) {
+              targetIdx = i
+              break
+            }
+          }
+        }
+        if (targetIdx !== -1) {
+          nextRows[targetIdx] = subtractLive(nextRows[targetIdx], item)
+          mutated = true
+        }
+      }
+    }
+
+    // 1. Reconcile explicit per-message dedupKeys and anonymous history fallbacks.
+    for (const g of otherGroups.values()) {
+      for (const [pKey, { part, records }] of g.parts.entries()) {
+        if ((part.total || 0) <= 0) continue
+        if (pKey.startsWith('history:')) {
+          const existingIdx = rowIdxByKey.get(`${g.hour}|${g.model}`)
+          const hasExisting =
+            existingIdx !== undefined &&
+            nextRows[existingIdx]?.parts?.some((p) => p?.dedupKey === pKey)
+          if (!hasExisting && upsertPartInRow(g.hour, g.model, part)) {
+            mutated = true
+            subtractLegacyUnrooted(g.model, records)
+          }
+          continue
+        }
+        const liveIdxs = (dedupRowIdxs.get(pKey) || []).filter((idx) =>
+          nextRows[idx]?.parts?.some((p) => p?.dedupKey === pKey)
+        )
+        if (liveIdxs.length) {
+          // Move already-archived per-message part if local hour rounding shifted.
+          let alreadyInTarget = false
+          let moved = false
+          for (const idx of liveIdxs) {
+            const row = nextRows[idx]
+            if (!row || row.model !== g.model) continue
+            if (row.hour === g.hour) {
+              alreadyInTarget = true
+            } else if (removeKeyFromRow(idx, pKey)) {
+              moved = true
+            }
+          }
+          if (moved && !alreadyInTarget) {
+            upsertPartInRow(g.hour, g.model, part)
+          }
+          if (moved) {
+            const nextIdx = rowIdxByKey.get(`${g.hour}|${g.model}`)
+            dedupRowIdxs.set(pKey, nextIdx !== undefined ? [nextIdx] : [])
+            mutated = true
+          }
+        } else if (upsertPartInRow(g.hour, g.model, part)) {
+          const nextIdx = rowIdxByKey.get(`${g.hour}|${g.model}`)
+          if (nextIdx !== undefined) dedupRowIdxs.set(pKey, [nextIdx])
+          mutated = true
+          subtractLegacyUnrooted(g.model, records)
+        }
+      }
+    }
+
+    // 2. Reconcile session-keyed parts (e.g. Codex) via overlap connected
+    // components so fractional-hour timezone shifts and DST transitions replace
+    // prior bucketings instead of double-counting, stale caches never shrink
+    // fresher DB history, and non-overlapping multi-hour session parts survive.
+    for (const [sKey, sg] of sessionGroups.entries()) {
+      const incoming = [...sg.buckets.values()].filter((b) => (b.part.total || 0) > 0)
+      if (!incoming.length) continue
+      const existing = []
+      for (const idx of sessionRowIdxs.get(sKey) || []) {
+        const row = nextRows[idx]
+        if (!row || !Array.isArray(row.parts)) continue
+        const agg = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, turns: 0 }
+        let matched = 0
+        let minTs = Infinity
+        let maxTs = -Infinity
+        for (const p of row.parts) {
+          if (p?.dedupKey !== sg.pKey) continue
+          addPartTotals(agg, p)
+          if (Number.isFinite(p.minTs) && p.minTs < minTs) minTs = p.minTs
+          if (Number.isFinite(p.maxTs) && p.maxTs > maxTs) maxTs = p.maxTs
+          matched++
+        }
+        if (matched > 0) {
+          existing.push({
+            rowIdx: idx,
+            hour: row.hour,
+            part: agg,
+            minTs: Number.isFinite(minTs) ? minTs : null,
+            maxTs: Number.isFinite(maxTs) ? maxTs : null,
+          })
+        }
+      }
+
+      const incAdj = Array.from({ length: incoming.length }, () => [])
+      const extAdj = Array.from({ length: existing.length }, () => [])
+      for (let a = 0; a < incoming.length; a++) {
+        const inc = incoming[a]
+        for (let b = 0; b < existing.length; b++) {
+          const ext = existing[b]
+          const overlaps =
+            ext.hour === inc.hour ||
+            inc.timestamps.some((ts) => matchesArchivedSessionRow(ts, ext, inc.hour))
+          if (overlaps) {
+            incAdj[a].push(b)
+            extAdj[b].push(a)
+          }
+        }
+      }
+
+      const visitedInc = new Uint8Array(incoming.length)
+      const visitedExt = new Uint8Array(existing.length)
+      for (let start = 0; start < incoming.length; start++) {
+        if (visitedInc[start]) continue
+        const incIdxs = []
+        const extIdxs = []
+        const qInc = [start]
+        visitedInc[start] = 1
+        while (qInc.length) {
+          const a = qInc.pop()
+          incIdxs.push(a)
+          for (const b of incAdj[a]) {
+            if (visitedExt[b]) continue
+            visitedExt[b] = 1
+            extIdxs.push(b)
+            for (const nextA of extAdj[b]) {
+              if (!visitedInc[nextA]) {
+                visitedInc[nextA] = 1
+                qInc.push(nextA)
+              }
+            }
+          }
+        }
+
+        const incSum = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, turns: 0 }
+        const extSum = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, turns: 0 }
+        for (const a of incIdxs) addPartTotals(incSum, incoming[a].part)
+        for (const b of extIdxs) addPartTotals(extSum, existing[b].part)
+
+        if (incIdxs.length === extIdxs.length) {
+          const sInc = [...incIdxs].sort((x, y) => incoming[x].hour - incoming[y].hour)
+          const sExt = [...extIdxs].sort((x, y) => existing[x].hour - existing[y].hour)
+          let identical = true
+          for (let k = 0; k < sInc.length; k++) {
+            const inc = incoming[sInc[k]]
+            const ext = existing[sExt[k]]
+            if (ext.hour !== inc.hour || !partsStatsEqual(ext.part, inc.part)) {
+              identical = false
+              break
+            }
+          }
+          if (identical) continue
+        }
+
+        const shouldReplace =
+          incSum.total > extSum.total ||
+          (incSum.total === extSum.total && incSum.turns >= extSum.turns)
+        if (!shouldReplace) continue
+
+        for (const b of extIdxs) removeKeyFromRow(existing[b].rowIdx, sg.pKey)
+        for (const a of incIdxs) upsertPartInRow(incoming[a].hour, sg.model, incoming[a].part)
+        mutated = true
+
+        if (extIdxs.length === 0) {
+          for (const a of incIdxs) subtractLegacyUnrooted(sg.model, incoming[a].records)
+        } else if (incSum.total > extSum.total) {
+          const targetHour = Math.max(...incIdxs.map((a) => incoming[a].hour))
+          subtractLegacyUnrooted(sg.model, [
+            {
+              ts: targetHour,
+              hour: targetHour,
+              input: Math.max(0, incSum.input - extSum.input),
+              output: Math.max(0, incSum.output - extSum.output),
+              cacheRead: Math.max(0, incSum.cacheRead - extSum.cacheRead),
+              cacheCreate: Math.max(0, incSum.cacheCreate - extSum.cacheCreate),
+              reasoning: Math.max(0, incSum.reasoning - extSum.reasoning),
+              total: incSum.total - extSum.total,
+              turns: Math.max(0, incSum.turns - extSum.turns),
+            },
+          ])
+        }
+      }
+    }
+
+    if (mutated) {
+      this.history.set(cli, nextRows.filter(Boolean))
+    }
+    return mutated
   }
 
   async ingestFile(file, opts) {
@@ -257,6 +636,7 @@ export class Store extends EventEmitter {
     } catch (err) {
       if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return false
       const prev = this.files.get(file)
+      if (prev) this._archiveDeletedEntry(file, prev)
       const deleted = this.files.delete(file)
       if (deleted) this._cacheDirty = true
       return Boolean(deleted && prev?.records?.length)
@@ -508,6 +888,7 @@ export class Store extends EventEmitter {
         if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') missing = true
       }
       if (missing) {
+        this._archiveDeletedEntry(key, entry)
         this.files.delete(key)
         if (!entry.parser.network) this._cacheDirty = true
         if (entry.records?.length) changed = true
@@ -627,8 +1008,13 @@ export class Store extends EventEmitter {
         b.turns += r.turns || 1
       }
       const liveDedupKeys = new Set()
+      const liveSessionKeys = new Set()
       for (const r of out) {
-        if (r.cli === cli && r.dedupKey) liveDedupKeys.add(r.dedupKey)
+        if (r.cli !== cli) continue
+        if (r.dedupKey) liveDedupKeys.add(r.dedupKey)
+        if (r.sessionId && r.sessionId !== 'archived') {
+          liveSessionKeys.add(`session:${cli}:${r.sessionId}`)
+        }
       }
       const seenPartKeys = new Set(liveDedupKeys)
       for (const r of rows) {
@@ -639,6 +1025,13 @@ export class Store extends EventEmitter {
             const kept = r.parts.filter((p) => {
               const key = p.dedupKey
               if (!key || key.startsWith('history:')) return r.ts < cutoff
+              if (key.startsWith('session:')) {
+                if (liveSessionKeys.has(key)) return false
+                const seenKey = `${key}|${r.hour ?? hourStartLocal(r.ts)}|${r.model}`
+                if (seenPartKeys.has(seenKey)) return false
+                seenPartKeys.add(seenKey)
+                return true
+              }
               if (seenPartKeys.has(key)) return false
               seenPartKeys.add(key)
               return true
@@ -1233,6 +1626,58 @@ function hourStartLocal(ms) {
   if (_hourStartCache.size > 50000) _hourStartCache.clear()
   _hourStartCache.set(q, h)
   return h
+}
+
+const ARCHIVE_HOUR_MS = 3600 * 1000
+const ARCHIVE_DST_SPRING_SLACK_MS = 15 * 60 * 1000
+
+function isArchivedHourOverlap(ts, existingHour, incomingHour) {
+  if (existingHour === incomingHour) return true
+  if (!Number.isFinite(ts) || !Number.isFinite(existingHour)) return false
+  const diff = ts - existingHour
+  if (diff >= 0 && diff < ARCHIVE_HOUR_MS) return true
+  // Fractional-hour DST spring-forward (e.g. Pacific/Chatham +12:45 -> +13:45)
+  // can push `setMinutes(0, 0, 0)` up to 15 minutes ahead of `ts`.
+  if (diff >= -ARCHIVE_DST_SPRING_SLACK_MS && diff < 0 && hourStartLocal(existingHour) !== existingHour) {
+    return true
+  }
+  return false
+}
+
+function matchesArchivedSessionRow(ts, existing, incomingHour) {
+  if (isArchivedHourOverlap(ts, existing.hour, incomingHour)) return true
+  if (
+    Number.isFinite(ts) &&
+    Number.isFinite(existing.minTs) &&
+    Number.isFinite(existing.maxTs) &&
+    ts >= existing.minTs &&
+    ts <= existing.maxTs
+  ) {
+    return true
+  }
+  return false
+}
+
+function addPartTotals(dst, src) {
+  dst.input += src.input || 0
+  dst.output += src.output || 0
+  dst.cacheRead += src.cacheRead || 0
+  dst.cacheCreate += src.cacheCreate || 0
+  dst.reasoning += src.reasoning || 0
+  dst.total += src.total || 0
+  dst.turns += src.turns || 1
+}
+
+function partsStatsEqual(a, b) {
+  return (
+    (a.input || 0) === (b.input || 0) &&
+    (a.output || 0) === (b.output || 0) &&
+    (a.cacheRead || 0) === (b.cacheRead || 0) &&
+    (a.cacheCreate || 0) === (b.cacheCreate || 0) &&
+    (a.reasoning || 0) === (b.reasoning || 0) &&
+    (a.total || 0) === (b.total || 0) &&
+    (a.turns || 1) === (b.turns || 1)
+  )
 }
 
 function subtractLive(r, live) {
