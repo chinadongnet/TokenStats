@@ -216,13 +216,18 @@ export class Store extends EventEmitter {
   }
 
   seedHistory(cli, rows) {
-    // AGY can prune old conversation databases. Preserve older hourly totals
-    // from the installed client while current on-disk usage stays authoritative.
+    // Local CLIs (Claude Code, Codex, Gemini, AGY) can prune or lose old
+    // transcript files. Preserve older hourly totals from the local DB while
+    // current on-disk usage stays authoritative. Drop cached `cost` on local
+    // CLIs so partial-hour `sumParts()` / `subtractLive()` slices and pricing
+    // updates are always estimated from exact remaining token components.
+    const isLocalEstimated = typeof cli === 'string' && !cli.startsWith('litellm:')
     this.history.set(
       cli,
-      rows.map((r) => ({
+      (rows || []).map((r) => ({
         ...r,
-        ...(cli === 'agy' ? { cost: undefined, reasoningIncludedInOutput: true } : {}),
+        ...(isLocalEstimated ? { cost: undefined } : {}),
+        ...(cli === 'agy' ? { reasoningIncludedInOutput: true } : {}),
         ts: r.hour,
         root: r.root ? norm(r.root) : null,
         sessionId: 'archived',
@@ -230,6 +235,153 @@ export class Store extends EventEmitter {
         dedupKey: `history:${cli}:${r.root ? norm(r.root) : 'default'}:${r.hour}:${r.model}`,
       }))
     )
+  }
+
+  // Fold a just-deleted file's deduplicated records into `this.history` so
+  // files created/updated and removed during the SAME app run (without a
+  // restart) are preserved immediately instead of being wiped by the next
+  // ingest. Only active for CLIs opted into history tracking via seedHistory().
+  _archiveDeletedEntry(file, entry) {
+    const cli = entry?.parser?.cli
+    if (!cli || entry.parser?.network || !this.history.has(cli)) return false
+    const rawRecs = Array.isArray(entry.records) ? entry.records : []
+    if (!rawRecs.length) return false
+    const uniqueRecs = dedupe(rawRecs)
+    if (!uniqueRecs.length) return false
+
+    const root = findRoot(file, entry.parser?.roots)
+    const normRoot = root ? norm(root) : null
+    const isLocalEstimated = !cli.startsWith('litellm:')
+
+    const grouped = new Map() // `${hour}|${model}` -> { hour, model, parts: Map<key, part> }
+    for (const r of uniqueRecs) {
+      if (!r || r.cli !== cli) continue
+      const hour = hourStartLocal(r.ts)
+      const model = r.model || cli
+      const gKey = `${hour}|${model}`
+      let g = grouped.get(gKey)
+      if (!g) {
+        g = { hour, model, parts: new Map() }
+        grouped.set(gKey, g)
+      }
+      const pKey =
+        r.dedupKey ||
+        (r.sessionId && r.sessionId !== 'archived'
+          ? `session:${cli}:${r.sessionId}`
+          : `history:${cli}:${normRoot || 'default'}:${hour}:${model}`)
+      const prev = g.parts.get(pKey)
+      const turns = r.turns || 1
+      if (!prev) {
+        g.parts.set(pKey, {
+          dedupKey: pKey,
+          input: r.input || 0,
+          output: r.output || 0,
+          cacheRead: r.cacheRead || 0,
+          cacheCreate: r.cacheCreate || 0,
+          reasoning: r.reasoning || 0,
+          total: r.total || 0,
+          turns,
+        })
+      } else if (pKey.startsWith('session:') || pKey.startsWith('history:')) {
+        prev.input += r.input || 0
+        prev.output += r.output || 0
+        prev.cacheRead += r.cacheRead || 0
+        prev.cacheCreate += r.cacheCreate || 0
+        prev.reasoning += r.reasoning || 0
+        prev.total += r.total || 0
+        prev.turns += turns
+      }
+    }
+    if (!grouped.size) return false
+
+    const prevRows = this.history.get(cli) || []
+    const nextRows = prevRows.map((row) => ({
+      ...row,
+      ...(Array.isArray(row.parts) ? { parts: row.parts.map((p) => ({ ...p })) } : {}),
+    }))
+    const rowIdxByKey = new Map()
+    for (let i = 0; i < nextRows.length; i++) {
+      const row = nextRows[i]
+      if (row.root === normRoot && Array.isArray(row.parts)) {
+        rowIdxByKey.set(`${row.hour}|${row.model}`, i)
+      }
+    }
+
+    let mutated = false
+    for (const [gKey, g] of grouped.entries()) {
+      const existingIdx = rowIdxByKey.get(gKey)
+      const incomingParts = [...g.parts.values()]
+      const newlyAddedParts = []
+      if (existingIdx !== undefined) {
+        const row = nextRows[existingIdx]
+        const partByKey = new Map()
+        for (let i = 0; i < row.parts.length; i++) {
+          if (row.parts[i]?.dedupKey) partByKey.set(row.parts[i].dedupKey, i)
+        }
+        for (const p of incomingParts) {
+          const pIdx = partByKey.get(p.dedupKey)
+          if (pIdx === undefined) {
+            row.parts.push(p)
+            partByKey.set(p.dedupKey, row.parts.length - 1)
+            newlyAddedParts.push(p)
+            mutated = true
+          } else if (p.dedupKey.startsWith('session:') && p.total > (row.parts[pIdx].total || 0)) {
+            const old = row.parts[pIdx]
+            const delta = {
+              input: Math.max(0, (p.input || 0) - (old.input || 0)),
+              output: Math.max(0, (p.output || 0) - (old.output || 0)),
+              cacheRead: Math.max(0, (p.cacheRead || 0) - (old.cacheRead || 0)),
+              cacheCreate: Math.max(0, (p.cacheCreate || 0) - (old.cacheCreate || 0)),
+              reasoning: Math.max(0, (p.reasoning || 0) - (old.reasoning || 0)),
+              total: (p.total || 0) - (old.total || 0),
+              turns: Math.max(0, (p.turns || 0) - (old.turns || 0)),
+            }
+            row.parts[pIdx] = p
+            if (delta.total > 0) newlyAddedParts.push(delta)
+            mutated = true
+          }
+        }
+        const recomputed = sumParts(row, row.parts)
+        if (recomputed) nextRows[existingIdx] = recomputed
+      } else {
+        const base = {
+          hour: g.hour,
+          ts: g.hour,
+          cli,
+          root: normRoot,
+          model: g.model,
+          ...(isLocalEstimated ? { cost: undefined } : {}),
+          ...(cli === 'agy' ? { reasoningIncludedInOutput: true } : {}),
+          sessionId: 'archived',
+          project: cli,
+          dedupKey: `history:${cli}:${normRoot || 'default'}:${g.hour}:${g.model}`,
+        }
+        const summed = sumParts(base, incomingParts)
+        if (summed) {
+          rowIdxByKey.set(gKey, nextRows.length)
+          nextRows.push(summed)
+          newlyAddedParts.push(...incomingParts)
+          mutated = true
+        }
+      }
+      // If a legacy unrooted fallback row exists for the same (hour, model),
+      // subtract only the newly-archived portion without shifting rowIdxByKey.
+      if (newlyAddedParts.length) {
+        const added = sumParts({}, newlyAddedParts)
+        if (added) {
+          for (let i = 0; i < nextRows.length; i++) {
+            const row = nextRows[i]
+            if (!row || row.root !== null || row.hour !== g.hour || row.model !== g.model) continue
+            nextRows[i] = subtractLive(row, added)
+            mutated = true
+          }
+        }
+      }
+    }
+    if (mutated) {
+      this.history.set(cli, nextRows.filter(Boolean))
+    }
+    return mutated
   }
 
   async ingestFile(file, opts) {
@@ -257,6 +409,7 @@ export class Store extends EventEmitter {
     } catch (err) {
       if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return false
       const prev = this.files.get(file)
+      if (prev) this._archiveDeletedEntry(file, prev)
       const deleted = this.files.delete(file)
       if (deleted) this._cacheDirty = true
       return Boolean(deleted && prev?.records?.length)
@@ -508,6 +661,7 @@ export class Store extends EventEmitter {
         if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') missing = true
       }
       if (missing) {
+        this._archiveDeletedEntry(key, entry)
         this.files.delete(key)
         if (!entry.parser.network) this._cacheDirty = true
         if (entry.records?.length) changed = true
@@ -627,8 +781,13 @@ export class Store extends EventEmitter {
         b.turns += r.turns || 1
       }
       const liveDedupKeys = new Set()
+      const liveSessionKeys = new Set()
       for (const r of out) {
-        if (r.cli === cli && r.dedupKey) liveDedupKeys.add(r.dedupKey)
+        if (r.cli !== cli) continue
+        if (r.dedupKey) liveDedupKeys.add(r.dedupKey)
+        if (r.sessionId && r.sessionId !== 'archived') {
+          liveSessionKeys.add(`session:${cli}:${r.sessionId}`)
+        }
       }
       const seenPartKeys = new Set(liveDedupKeys)
       for (const r of rows) {
@@ -639,6 +798,13 @@ export class Store extends EventEmitter {
             const kept = r.parts.filter((p) => {
               const key = p.dedupKey
               if (!key || key.startsWith('history:')) return r.ts < cutoff
+              if (key.startsWith('session:')) {
+                if (liveSessionKeys.has(key)) return false
+                const seenKey = `${key}|${r.hour ?? hourStartLocal(r.ts)}|${r.model}`
+                if (seenPartKeys.has(seenKey)) return false
+                seenPartKeys.add(seenKey)
+                return true
+              }
               if (seenPartKeys.has(key)) return false
               seenPartKeys.add(key)
               return true

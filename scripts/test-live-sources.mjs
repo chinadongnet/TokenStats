@@ -208,7 +208,151 @@ try {
   configureCursorArchive({ load: (user) => tempDb.listCursorUsage(user) })
   globalThis.fetch = async () => new Response('', { status: 429 })
   assert.equal((await cursor.parseFile(cursorFile)).length, 3, 'rate limits must retain archived history')
-  console.log('JSONL boundaries, concurrent ingestion, WAL validation, Opus/API CSV, archive and backoff: ok')
+
+  // Local CLI anti-deletion archiving (Claude Code, Codex, Gemini):
+  // partial-hour deletion, live same-run deletion without restart, resumed-session
+  // dedup, multi-model Codex growth + deletion, persistence across restart,
+  // cloud-only backfilled row preservation, and LiteLLM pendingPruneClis queue.
+  const archDbPath = path.join(root, 'arch.sqlite')
+  const { ARCHIVED_LOCAL_CLIS } = await import('../src/main/core/db.js')
+  const { performSync } = await import('../src/main/core/cloudSync.js')
+  const claudeProj = path.join(process.env.AIMON_CLAUDE_ROOT, 'proj-a')
+  const geminiChats = path.join(process.env.AIMON_GEMINI_ROOT, 'proj-g', 'chats')
+  await fsp.mkdir(claudeProj, { recursive: true })
+  await fsp.mkdir(geminiChats, { recursive: true })
+  // Clean existing codex test file from earlier section
+  await fsp.rm(file, { force: true })
+
+  const claudeLine = (ts, msgId, reqId, input, output, model = 'claude-opus-5') =>
+    JSON.stringify({
+      type: 'assistant',
+      timestamp: ts,
+      requestId: reqId,
+      sessionId: msgId,
+      cwd: 'D:/proj-a',
+      message: { id: msgId, model, usage: { input_tokens: input, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } },
+    }) + '\n'
+  const cOld = path.join(claudeProj, 'sess-old.jsonl')
+  const cHourA = path.join(claudeProj, 'sess-a.jsonl')
+  const cHourB = path.join(claudeProj, 'sess-b.jsonl')
+  const cResume = path.join(claudeProj, 'sess-b-resumed.jsonl')
+  await fsp.writeFile(cOld, claudeLine('2026-09-01T08:10:00Z', 'm-old', 'r-old', 100, 50))
+  await fsp.writeFile(
+    cHourA,
+    claudeLine('2026-09-12T15:05:00Z', 'm-a1', 'r-a1', 600, 400) +
+      claudeLine('2026-09-12T15:05:00Z', 'm-a1', 'r-a1', 600, 400) // duplicate content block
+  )
+  await fsp.writeFile(cHourB, claudeLine('2026-09-12T15:20:00Z', 'm-b1', 'r-b1', 300, 200))
+  await fsp.writeFile(cResume, claudeLine('2026-09-12T15:20:00Z', 'm-b1', 'r-b1', 300, 200)) // resumed copy
+
+  const gSess = path.join(geminiChats, 'session-2026-09-12.jsonl')
+  await fsp.writeFile(
+    gSess,
+    JSON.stringify({
+      id: 'g-msg-1',
+      type: 'gemini',
+      timestamp: '2026-09-12T15:10:00Z',
+      model: 'gemini-3-pro',
+      tokens: { input: 200, output: 100, cached: 0, thoughts: 0, total: 300 },
+    }) + '\n'
+  )
+
+  const cxMeta = (id, model) =>
+    JSON.stringify({ type: 'session_meta', payload: { id, model, cwd: 'D:/proj-x' } }) + '\n'
+  const cxTurn = (ts, total, input = total - 20, output = 20) =>
+    JSON.stringify({
+      timestamp: ts,
+      type: 'event_msg',
+      payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, output_tokens: output, total_tokens: total } } },
+    }) + '\n'
+  const cxCtx = (model) => JSON.stringify({ type: 'turn_context', payload: { model, cwd: 'D:/proj-x' } }) + '\n'
+  const cxFileA = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-a.jsonl')
+  const cxFileB = path.join(process.env.AIMON_CODEX_ROOT, 'rollout-b.jsonl')
+  await fsp.writeFile(cxFileA, cxMeta('cx-u1', 'gpt-5') + cxTurn('2026-09-12T15:05:00Z', 200))
+  await fsp.writeFile(cxFileB, cxMeta('cx-u2', 'gpt-5') + cxTurn('2026-09-12T15:15:00Z', 400))
+
+  const archDb1 = await new UsageDb({ dbPath: archDbPath }).open()
+  const archStore1 = new Store()
+  for (const cli of ARCHIVED_LOCAL_CLIS) archStore1.seedHistory(cli, archDb1.cliHistory(cli))
+  await archStore1.scanAllLocal()
+  const expectedClaudeTotal = 150 + 1000 + 500
+  const expectedClaudeCost = costFor({ cli: 'claude', model: 'claude-opus-5', input: 1000, output: 650, cacheRead: 0, cacheCreate: 0, reasoning: 0 })
+  assert.equal(archStore1.dedupedRecords().filter((r) => r.cli === 'claude').reduce((n, r) => n + r.total, 0), expectedClaudeTotal)
+  archDb1.ingest(archStore1.dedupedRecords())
+
+  // Same-run growth + brand-new Claude session, then live deletion WITHOUT restart!
+  const cLiveNew = path.join(claudeProj, 'sess-live-new.jsonl')
+  await fsp.writeFile(cLiveNew, claudeLine('2026-09-12T15:40:00Z', 'm-new', 'r-new', 120, 80))
+  await archStore1.ingestFile(cLiveNew)
+  await fsp.appendFile(cxFileA, cxCtx('gpt-5-codex') + cxTurn('2026-09-12T15:30:00Z', 500, 440, 60))
+  await archStore1.ingestFile(cxFileA)
+
+  // Delete cHourA (mid-hour partial delete while cOld < cHourA and cHourB still exist),
+  // cHourB (resumed copy cResume still exists -> must NOT double-count!),
+  // cLiveNew (created & deleted in same run before restart), gSess, and cxFileA (grew 200 -> 500 across 2 models!)
+  await fsp.rm(cHourA, { force: true })
+  await fsp.rm(cHourB, { force: true })
+  await fsp.rm(cLiveNew, { force: true })
+  await fsp.rm(gSess, { force: true })
+  await fsp.rm(cxFileA, { force: true })
+  await archStore1.scanAllLocal()
+
+  const claudeAfterLiveDel = archStore1.dedupedRecords().filter((r) => r.cli === 'claude')
+  assert.equal(claudeAfterLiveDel.reduce((n, r) => n + r.total, 0), expectedClaudeTotal + 200, 'same-run & partial-hour Claude deletions must be preserved without double-counting resumed copy')
+  const expectedClaudeCostAfter = expectedClaudeCost + costFor({ cli: 'claude', model: 'claude-opus-5', input: 120, output: 80, cacheRead: 0, cacheCreate: 0, reasoning: 0 })
+  assert.ok(Math.abs(claudeAfterLiveDel.reduce((n, r) => n + costFor(r), 0) - expectedClaudeCostAfter) < 1e-9, 'partial-hour Claude cost must not double-bill')
+  assert.equal(archStore1.dedupedRecords().filter((r) => r.cli === 'gemini').reduce((n, r) => n + r.total, 0), 300, 'deleted Gemini session must be preserved')
+  assert.equal(archStore1.dedupedRecords().filter((r) => r.cli === 'codex').reduce((n, r) => n + r.total, 0), 900, 'deleted multi-model Codex session (500) + live sibling (400) must equal 900')
+  archDb1.ingest(archStore1.dedupedRecords())
+
+  // Simulate full restart after deleting ALL remaining local files
+  await fsp.rm(cOld, { force: true })
+  await fsp.rm(cResume, { force: true })
+  await fsp.rm(cxFileB, { force: true })
+  const archDb2 = await new UsageDb({ dbPath: archDbPath }).open()
+  const archStore2 = new Store()
+  for (const cli of ARCHIVED_LOCAL_CLIS) archStore2.seedHistory(cli, archDb2.cliHistory(cli))
+  await archStore2.scanAllLocal()
+  assert.equal(archStore2.dedupedRecords().filter((r) => r.cli === 'claude').reduce((n, r) => n + r.total, 0), expectedClaudeTotal + 200, 'Claude history must survive full restart after all files removed')
+  assert.equal(archStore2.dedupedRecords().filter((r) => r.cli === 'gemini').reduce((n, r) => n + r.total, 0), 300, 'Gemini history must survive full restart')
+  assert.equal(archStore2.dedupedRecords().filter((r) => r.cli === 'codex').reduce((n, r) => n + r.total, 0), 900, 'Codex history must survive full restart')
+
+  // Cloud-only backfilled row on curDev stays visible in cloud_usage_hourly across saveCloudAccountSync + local ingest
+  const backfilledHour = Date.parse('2026-08-01T10:00:00Z')
+  archDb2.ingest(archStore2.dedupedRecords())
+  archDb2.saveCloudAccountSync(
+    {
+      currentKeyId: 'self-key',
+      devices: [{ id: 'self-key', name: 'CDH-3090', lastSyncAt: Date.now(), revoked: false, isCurrent: true }],
+      snapshots: [],
+      hours: [
+        { keyId: 'self-key', hour: backfilledHour, cli: 'claude', model: 'claude-opus-5', input: 500, output: 500, total: 1000, cost: 45, turns: 4 },
+      ],
+    },
+    { authoritativeLocal: true }
+  )
+  archDb2.ingest(archStore2.dedupedRecords())
+  const claudeCloudTotal = archDb2.cloudOverview('account').totals.all.total
+  assert.equal(claudeCloudTotal, expectedClaudeTotal + 200 + 300 + 900 + 1000, 'cloud-only backfilled history must stay intact across local ingests')
+
+  // LiteLLM Settings mutation queues pendingPruneClis, transmits it on batch 0 with replaceFrom: 0, and clears after success
+  const prov = archDb2.upsertLitellmProvider({ name: 'P', baseUrl: 'https://p.example.com', apiKey: 'k' })
+  archDb2.saveCloudSync({ endpoint: 'https://token.chinadong.net', apiKey: 'tsk_test1234567890', enabled: true, syncMinutes: 60 })
+  archDb2.updateCloudSyncState({ fullResync: false, lastSyncAt: Date.now() })
+  archDb2.saveModelSetting({ providerId: prov.id, model: 'gpt-4o', visible: false, displayName: null })
+  assert.deepEqual(archDb2.getCloudSync().pendingPruneClis, [`litellm:${prov.id}`])
+  let capturedBody = null
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = JSON.parse(init.body)
+    return new Response(JSON.stringify({ ok: true, accepted: capturedBody.hours.length }))
+  }
+  const syncRes = await performSync({ db: archDb2, store: archStore2, liveByCli: {}, appVersion: '0.2.55' })
+  assert.equal(syncRes.ok, true)
+  assert.equal(capturedBody.replaceFrom, 0)
+  assert.deepEqual(capturedBody.pruneClis, [`litellm:${prov.id}`])
+  assert.deepEqual(archDb2.getCloudSync().pendingPruneClis, [])
+
+  console.log('JSONL boundaries, concurrent ingestion, WAL validation, Opus/API CSV, local CLI archiving, cloud pruneClis, archive and backoff: ok')
 } finally {
   globalThis.fetch = originalFetch
   await store.stop()
