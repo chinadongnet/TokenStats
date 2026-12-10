@@ -870,6 +870,21 @@ function recordsForView(deviceId = null) {
   return db.recordsForDevice(eff, localRecs)
 }
 
+function renewalEndMs(renewal) {
+  const end = renewal?.end ?? renewal?.endMs
+  return Number.isFinite(end) ? end : null
+}
+
+// Keep a cloud renewal while its end is still ahead. A Cursor plan with no
+// local live cycle has its renewal cleared; the account overlay must then
+// keep the other device's still-open renewal with the remote quota.
+function openRenewal(renewal, now = Date.now()) {
+  const end = renewalEndMs(renewal)
+  if (!renewal || end == null || end <= now) return null
+  if (renewal.end === end) return renewal
+  return { ...renewal, end, endMs: renewal.endMs ?? end }
+}
+
 function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingLive = false } = {}) {
   const usedCloud = new Set()
   const entryClis = (item) =>
@@ -943,7 +958,10 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
     }
     const fresh = freshLive(cr?.windows)
     if (cr && fresh.length) {
-      return { ...e, windows: fresh, renewal: e.renewal ?? null }
+      // Local live data sets e.renewal from the API. When that is missing,
+      // keep the other device's still-open renewal so the countdown and
+      // cycle-value row stay with the remote quota windows.
+      return { ...e, windows: fresh, renewal: e.renewal || openRenewal(cr.renewal) }
     }
     return e
   })
@@ -978,7 +996,7 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
       monthlyUsd: Number(cr.monthlyUsd) || 0,
       bindings,
       windows: fresh,
-      renewal: cr.renewal && !(Number.isFinite(cr.renewal.end ?? cr.renewal.endMs) && (cr.renewal.end ?? cr.renewal.endMs) <= Date.now()) ? cr.renewal || null : null,
+      renewal: openRenewal(cr.renewal),
     })
   }
   return out
