@@ -198,8 +198,8 @@ const valueClass = (pct) => (pct >= 100 ? 'good' : pct >= 50 ? 'ok' : 'bad')
 function QuotaBig({ plan, now, color }) {
   const cells = []
   for (const w of plan.windows) {
-    if (w.source !== 'live') continue
-    const left = w.end ? Math.max(0, w.end - now) : 0
+    if (w.source !== 'live' || w.open === false || !w.end || w.end <= now) continue
+    const left = Math.max(0, w.end - now)
     // Fraction of the window's length still remaining — drives the clock dial.
     const tFrac = w.end && w.periodMs ? Math.min(1, Math.max(0, left / w.periodMs)) : 0
     const uFrac = Math.min(1, Math.max(0, (w.remainingPercent || 0) / 100))

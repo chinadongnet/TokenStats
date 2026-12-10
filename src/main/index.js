@@ -930,14 +930,20 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
     return pickBest(bySyntheticCli)
   }
 
+  const freshLive = (ws) =>
+    (ws || []).filter((w) => {
+      const end = w?.end ?? w?.endMs
+      return !(Number.isFinite(end) && end <= Date.now())
+    })
   const out = baseEntries.map((e) => {
     const cr = findMatchingCloud(e)
     if (cr) usedCloud.add(cr)
-    if (preferExistingLive && (e.windows || []).some((w) => w.source === 'live')) {
+    if (preferExistingLive && freshLive(e.windows).some((w) => w.source === 'live')) {
       return e
     }
-    if (cr && Array.isArray(cr.windows) && cr.windows.length) {
-      return { ...e, windows: cr.windows, renewal: e.renewal || cr.renewal }
+    const fresh = freshLive(cr?.windows)
+    if (cr && fresh.length) {
+      return { ...e, windows: fresh, renewal: e.renewal ?? null }
     }
     return e
   })
@@ -951,8 +957,11 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
 
   for (const cr of cloudResets) {
     if (usedCloud.has(cr)) continue
-    const hasLiveWindows = Array.isArray(cr.windows) && cr.windows.length > 0
-    if (!hasLiveWindows) continue
+    const fresh = (cr.windows || []).filter((w) => {
+      const end = w?.end ?? w?.endMs
+      return !(Number.isFinite(end) && end <= Date.now())
+    })
+    if (!fresh.length) continue
     const crClis = [...entryClis(cr)]
     if (preferExistingLive && crClis.length > 0 && crClis.every((c) => liveCoveredClis.has(c))) {
       continue
@@ -968,8 +977,8 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
       name: cr.name || cr.planName || 'Plan',
       monthlyUsd: Number(cr.monthlyUsd) || 0,
       bindings,
-      windows: cr.windows,
-      renewal: cr.renewal || null,
+      windows: fresh,
+      renewal: cr.renewal && !(Number.isFinite(cr.renewal.end ?? cr.renewal.endMs) && (cr.renewal.end ?? cr.renewal.endMs) <= Date.now()) ? cr.renewal || null : null,
     })
   }
   return out

@@ -1,8 +1,12 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 import initSqlJs from 'sql.js'
 import { CLI_ROOTS, CONFIG_DIR } from '../paths.js'
+import { withSqliteBtreeReader } from '../sqliteBtree.js'
 
 // Cursor's IDE keeps a local chat/composer db (state.vscdb, table cursorDiskKV)
 // but — verified 2026-07 by raw-scanning the whole db + WAL for token fields —
@@ -185,7 +189,134 @@ async function scanFileForToken(file, { scanAll = false } = {}) {
   }
 }
 
+const SAFE_STORAGE_PREFIX = 'cursor-safe-storage:v1:'
+
+function cursorLocalStatePath() {
+  const home = os.homedir()
+  if (process.platform === 'win32') return path.join(home, 'AppData', 'Roaming', 'Cursor', 'Local State')
+  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'Cursor', 'Local State')
+  return path.join(home, '.config', 'Cursor', 'Local State')
+}
+
+function cellText(value) {
+  if (typeof value === 'string') return value
+  if (Buffer.isBuffer(value)) return value.toString('utf8')
+  return ''
+}
+
+// Cursor's os_crypt key is DPAPI-wrapped in Local State. The cell value is
+// base64(v10 || 12-byte nonce || ciphertext || 16-byte GCM tag). Decrypt in
+// memory only; never log the key, blob, or plaintext.
+function dpapiUnprotect(blob) {
+  const script = `
+$ErrorActionPreference = 'Stop'
+$b64 = [Console]::In.ReadToEnd().Trim()
+$bytes = [Convert]::FromBase64String($b64)
+Add-Type -AssemblyName System.Security
+$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+[Console]::Out.Write([Convert]::ToBase64String($plain))
+`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { windowsHide: true })
+    const out = []
+    ps.stdout.on('data', (d) => out.push(d))
+    ps.stderr.on('data', () => {})
+    ps.on('error', () => {
+      const err = new Error('dpapi spawn failed')
+      err.name = 'DpapiSpawnFailed'
+      reject(err)
+    })
+    ps.on('close', (code) => {
+      if (code !== 0) {
+        const err = new Error('dpapi failed')
+        err.name = 'DpapiFailed'
+        reject(err)
+        return
+      }
+      try {
+        resolve(Buffer.from(Buffer.concat(out).toString('utf8').trim(), 'base64'))
+      } catch {
+        const err = new Error('dpapi output invalid')
+        err.name = 'DpapiOutputInvalid'
+        reject(err)
+      }
+    })
+    ps.stdin.write(blob.toString('base64'))
+    ps.stdin.end()
+  })
+}
+
+function decryptV10(blob, key) {
+  if (blob.length < 31 || blob.subarray(0, 3).toString('utf8') !== 'v10' || key.length !== 32) return null
+  const nonce = blob.subarray(3, 15)
+  const tag = blob.subarray(blob.length - 16)
+  const data = blob.subarray(15, blob.length - 16)
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce)
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8')
+}
+
+async function decryptSafeStorageToken(stored) {
+  if (process.platform !== 'win32' || !stored.startsWith(SAFE_STORAGE_PREFIX)) return null
+  let aesKey = null
+  try {
+    const packed = Buffer.from(stored.slice(SAFE_STORAGE_PREFIX.length), 'base64')
+    const state = JSON.parse(fs.readFileSync(cursorLocalStatePath(), 'utf8'))
+    const wrapped = Buffer.from(state?.os_crypt?.encrypted_key || '', 'base64')
+    if (wrapped.subarray(0, 5).toString('utf8') !== 'DPAPI') return null
+    aesKey = await dpapiUnprotect(wrapped.subarray(5))
+    const plain = decryptV10(packed, aesKey)
+    if (!plain) return null
+    if (plain.startsWith('eyJ')) return normalizeJwt(plain.trim())
+    if (plain.startsWith('{') || plain.startsWith('[')) {
+      const walk = (node) => {
+        if (typeof node === 'string' && node.startsWith('eyJ')) return normalizeJwt(node.trim())
+        if (!node || typeof node !== 'object') return null
+        for (const v of Object.values(node)) {
+          const hit = walk(v)
+          if (hit) return hit
+        }
+        return null
+      }
+      return walk(JSON.parse(plain))
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    aesKey?.fill?.(0)
+  }
+}
+
+async function readItemTableAccessToken(file) {
+  const opened = await withSqliteBtreeReader(file, async ({ tables, scanTable }) => {
+    const item = tables.get('ItemTable')
+    if (!item) return ''
+    let value = ''
+    const ok = await scanTable(item.rootPage, (_rowid, vals) => {
+      if (cellText(vals[0]) !== 'cursorAuth/accessToken') return false
+      value = cellText(vals[1])
+      return true
+    })
+    return ok ? value : null
+  })
+  if (!opened?.ok) return null
+  const stored = opened.value || ''
+  if (stored.startsWith(SAFE_STORAGE_PREFIX)) return decryptSafeStorageToken(stored)
+  if (stored.startsWith('eyJ')) return normalizeJwt(stored.trim())
+  return null
+}
+
 export async function readAccessToken(file) {
+  // ItemTable plus WAL frames. Current Cursor builds store the session as
+  // cursor-safe-storage:v1 ciphertext, which the byte scan below cannot read.
+  try {
+    const tableToken = await readItemTableAccessToken(file)
+    if (tableToken && !isTokenExpired(decodeJwt(tableToken))) return tableToken
+  } catch {
+    // Fall through to the plaintext JWT scan.
+  }
   // Check the WAL first: when Cursor refreshes its auth session while running,
   // the new ItemTable page lands in state.vscdb-wal before checkpointing to
   // state.vscdb. WAL frames are append-only, so scanAll picks the newest one.
@@ -372,19 +503,24 @@ async function fetchUsageCsv(token, fromMs = 0, { backfillBeforeMs = 0, recentFr
 // carries the plan's billing cycle and % consumed — `totalPercentUsed` is the
 // "Total" figure on that page (auto/api are its sub-breakdowns). Returned in the
 // standard live-window shape so it can overlay the Cursor plan's monthly window.
-function parseUsageSummary(json) {
+function parseUsageSummary(json, nowMs = Date.now()) {
   const p = json?.individualUsage?.plan
   if (!p || typeof p.totalPercentUsed !== 'number') return []
   const used = Math.max(0, Math.min(100, p.totalPercentUsed))
   const start = Date.parse(json.billingCycleStart)
   const end = Date.parse(json.billingCycleEnd)
+  // A missing or already-finished cycle is not a live window. Callers hide it
+  // instead of keeping the previous device's reset time.
+  if (!Number.isFinite(end) || end <= nowMs) return []
   return [
     {
       label: 'monthly',
-      windowMinutes: Number.isFinite(start) && Number.isFinite(end) ? Math.round((end - start) / 60000) : 43200,
+      windowMinutes: Number.isFinite(start) ? Math.round((end - start) / 60000) : 43200,
       usedPercent: used,
       remainingPercent: Math.max(0, 100 - used),
-      resetsAt: Number.isFinite(end) ? end : null,
+      resetsAt: end,
+      cycleStart: Number.isFinite(start) ? start : null,
+      cycleEnd: end,
     },
   ]
 }
@@ -453,7 +589,8 @@ async function loadDefaultArchive(userId) {
 // overlay the Cursor plan's Quota window.
 let latestWindows = []
 export function cursorResetWindows() {
-  return latestWindows
+  const now = Date.now()
+  return latestWindows.filter((w) => w.resetsAt == null || w.resetsAt > now)
 }
 
 function recordsEqual(a, b) {
