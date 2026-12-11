@@ -8,6 +8,14 @@ import { RESET_PERIODS, ANCHORED_PERIODS } from './subscriptions.js'
 
 const require = createRequire(import.meta.url)
 
+// Local file-backed CLIs whose parsed hourly records are archived in
+// `usage_root_hourly` (with per-turn / per-session `parts_json`) so deleting or
+// auto-pruning transcripts on disk (e.g. Claude Code's 30-day cleanup, Codex
+// rollout removal, Gemini/AGY conversation pruning) never wipes usage history.
+export const ARCHIVED_LOCAL_CLIS = Object.freeze(['claude', 'codex', 'gemini', 'agy'])
+const ARCHIVED_LOCAL_CLI_SET = new Set(ARCHIVED_LOCAL_CLIS)
+const ARCHIVED_LOCAL_CLI_SQL = ARCHIVED_LOCAL_CLIS.map((c) => `'${c}'`).join(',')
+
 // SQLite (via sql.js / WASM) persistence of HOURLY usage buckets, plus (since the
 // multi-provider LiteLLM settings feature) the LiteLLM provider configs and
 // per-model visibility/rename settings that used to live in config.json.
@@ -119,7 +127,8 @@ CREATE TABLE IF NOT EXISTS cloud_sync (
   last_error   TEXT,
   subs_base_hash TEXT,
   subs_conflict_json TEXT,
-  selected_device TEXT NOT NULL DEFAULT 'account'
+  selected_device TEXT NOT NULL DEFAULT 'account',
+  pending_prune_clis TEXT
 );
 
 CREATE TABLE IF NOT EXISTS cloud_devices (
@@ -183,6 +192,7 @@ function migrateSchema(db) {
   if (!cloudCols.has('subs_base_hash')) db.run('ALTER TABLE cloud_sync ADD COLUMN subs_base_hash TEXT')
   if (!cloudCols.has('subs_conflict_json')) db.run('ALTER TABLE cloud_sync ADD COLUMN subs_conflict_json TEXT')
   if (!cloudCols.has('selected_device')) db.run("ALTER TABLE cloud_sync ADD COLUMN selected_device TEXT NOT NULL DEFAULT 'account'")
+  if (!cloudCols.has('pending_prune_clis')) db.run('ALTER TABLE cloud_sync ADD COLUMN pending_prune_clis TEXT')
   const rootHourly = columns('usage_root_hourly')
   if (!rootHourly.has('parts_json')) db.run('ALTER TABLE usage_root_hourly ADD COLUMN parts_json TEXT')
   const cursorArchiveCols = columns('cursor_usage_archive')
@@ -419,9 +429,9 @@ export class UsageDb {
         this.markMigration('hourly-cloud-refresh-v1')
       }
       const hasStaleRootRows =
-        this.rows("SELECT 1 FROM usage_root_hourly WHERE cli != 'agy' AND root NOT LIKE 'alias:%' LIMIT 1").length > 0
+        this.rows(`SELECT 1 FROM usage_root_hourly WHERE cli NOT IN (${ARCHIVED_LOCAL_CLI_SQL}) AND root NOT LIKE 'alias:%' LIMIT 1`).length > 0
       if (hasStaleRootRows) {
-        this.db.run("DELETE FROM usage_root_hourly WHERE cli != 'agy' AND root NOT LIKE 'alias:%'")
+        this.db.run(`DELETE FROM usage_root_hourly WHERE cli NOT IN (${ARCHIVED_LOCAL_CLI_SQL}) AND root NOT LIKE 'alias:%'`)
       }
       const fl = this.rows('PRAGMA freelist_count')[0]?.freelist_count || 0
       if (hasStaleRootRows || fl > 1000) {
@@ -492,11 +502,27 @@ export class UsageDb {
         (typeof r.cli === 'string' && r.cli.startsWith('litellm:') && r.project && r.project !== r.cli
           ? 'alias:' + r.project
           : null)
-      if (effRoot && (r.cli === 'agy' || effRoot.startsWith('alias:'))) {
+      const archiveLocal = ARCHIVED_LOCAL_CLI_SET.has(r.cli)
+      if (effRoot && (archiveLocal || effRoot.startsWith('alias:'))) {
         const rKey = hour + '|' + r.cli + '|' + effRoot + '|' + r.model
         let rb = rootBuckets.get(rKey)
         if (!rb) {
-          rb = { hour, cli: r.cli, root: effRoot, model: r.model, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, cost: 0, turns: 0, parts: [] }
+          rb = {
+            hour,
+            cli: r.cli,
+            root: effRoot,
+            model: r.model,
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheCreate: 0,
+            reasoning: 0,
+            total: 0,
+            cost: 0,
+            turns: 0,
+            parts: [],
+            partsByKey: new Map(),
+          }
           rootBuckets.set(rKey, rb)
         }
         rb.input += r.input
@@ -507,12 +533,35 @@ export class UsageDb {
         rb.total += r.total
         rb.cost += cost
         rb.turns += turns
-        if (r.cli === 'agy') {
+        if (archiveLocal) {
           if (Array.isArray(r.parts) && r.parts.length) {
-            rb.parts.push(...r.parts)
+            for (const p of r.parts) appendArchivePart(rb, p)
           } else if (r.dedupKey) {
-            rb.parts.push({
+            appendArchivePart(rb, {
               dedupKey: r.dedupKey,
+              input: r.input,
+              output: r.output,
+              cacheRead: r.cacheRead,
+              cacheCreate: r.cacheCreate,
+              reasoning: r.reasoning,
+              total: r.total,
+              turns,
+            })
+          } else if (r.sessionId && r.sessionId !== 'archived') {
+            appendArchivePart(rb, {
+              dedupKey: `session:${r.cli}:${r.sessionId}`,
+              input: r.input,
+              output: r.output,
+              cacheRead: r.cacheRead,
+              cacheCreate: r.cacheCreate,
+              reasoning: r.reasoning,
+              total: r.total,
+              turns,
+              ...(Number.isFinite(r.ts) ? { minTs: r.ts, maxTs: r.ts } : {}),
+            })
+          } else {
+            appendArchivePart(rb, {
+              dedupKey: `history:${r.cli}:${effRoot}:${hour}:${r.model}`,
               input: r.input,
               output: r.output,
               cacheRead: r.cacheRead,
@@ -608,9 +657,27 @@ export class UsageDb {
       }
       // Keep the current device's rows in cloud_usage_hourly in sync with local
       // ingests so "all devices (account)" and "this device" views immediately
-      // reflect new local usage even between cloud sync passes.
+      // reflect new local usage even between cloud sync passes, while retaining
+      // cloud-only historical non-LiteLLM rows (e.g. archived/backfilled rows
+      // kept by cloud anti-deletion protection on a reinstalled machine).
       if (curDev?.id) {
-        this.db.run('DELETE FROM cloud_usage_hourly WHERE key_id = ?', [curDev.id])
+        const existingCurRows = this.rows(
+          'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+          [curDev.id]
+        )
+        const delStmt = this.db.prepare(
+          'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
+        )
+        try {
+          for (const er of existingCurRows) {
+            const fullKey = `${er.hour}|${er.cli}|${er.model}`
+            if (er.cli.startsWith('litellm:') || prevLocalMap.has(fullKey) || buckets.has(fullKey)) {
+              delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
+            }
+          }
+        } finally {
+          try { delStmt.free() } catch {}
+        }
         const cStmt = this.db.prepare(
           'INSERT INTO cloud_usage_hourly (key_id,hour,cli,model,input,output,cache_read,cache_create,reasoning,total,cost,turns) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
         )
@@ -718,6 +785,9 @@ export class UsageDb {
         'UPDATE litellm_providers SET name=?, base_url=?, api_key=?, color=?, sync_minutes=?, enabled=?, updated_at=? WHERE id=?',
         [row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, now, row.id]
       )
+      if (existing.enabled && !row.enabled) {
+        this.queueCloudPruneCli('litellm:' + row.id, { persist: false })
+      }
     } else {
       this.db.run(
         'INSERT INTO litellm_providers (id,name,base_url,api_key,color,sync_minutes,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
@@ -734,6 +804,7 @@ export class UsageDb {
     this.db.run('DELETE FROM litellm_providers WHERE id = ?', [id])
     this.db.run('DELETE FROM litellm_model_settings WHERE provider_id = ?', [id])
     this.db.run('DELETE FROM litellm_usage WHERE provider_id = ?', [id])
+    this.queueCloudPruneCli('litellm:' + id, { persist: false })
     this.persist()
   }
 
@@ -756,6 +827,7 @@ export class UsageDb {
        ON CONFLICT(provider_id, model) DO UPDATE SET visible=excluded.visible, display_name=excluded.display_name`,
       [providerId, model, v, name]
     )
+    this.queueCloudPruneCli('litellm:' + providerId, { persist: false })
     this.persist()
   }
 
@@ -841,6 +913,17 @@ export class UsageDb {
         subsConflict = null
       }
     }
+    let pendingPruneClis = []
+    if (r.pending_prune_clis) {
+      try {
+        const parsed = JSON.parse(r.pending_prune_clis)
+        if (Array.isArray(parsed)) {
+          pendingPruneClis = [...new Set(parsed.filter((c) => typeof c === 'string' && c.startsWith('litellm:')))]
+        }
+      } catch {
+        pendingPruneClis = []
+      }
+    }
     return {
       endpoint: r.endpoint || '',
       apiKey: r.api_key || '',
@@ -852,7 +935,24 @@ export class UsageDb {
       subsBaseHash: r.subs_base_hash || null,
       subsConflict,
       selectedDevice: r.selected_device || 'account',
+      pendingPruneClis,
     }
+  }
+
+  // Record an intentional LiteLLM Settings mutation (model hide/rename or
+  // provider disable/delete) so the next cloud sync explicitly authorizes
+  // pruning ONLY that `litellm:<id>` on the anti-deletion-protected server.
+  queueCloudPruneCli(cli, { persist = true } = {}) {
+    if (typeof cli !== 'string' || !cli.startsWith('litellm:')) return
+    const cur = this.getCloudSync()
+    const next = [...new Set([...(cur.pendingPruneClis || []), cli])]
+    this.pruneClisGen = (this.pruneClisGen || 0) + 1
+    this.fullResyncGen = (this.fullResyncGen || 0) + 1
+    this.db.run(
+      'UPDATE cloud_sync SET pending_prune_clis=?, full_resync=1 WHERE id=1',
+      [JSON.stringify(next)]
+    )
+    if (persist) this.persist()
   }
 
   // Any config change flags full_resync so the next push re-sends everything —
@@ -871,7 +971,7 @@ export class UsageDb {
         this.db.run('DELETE FROM cloud_devices')
         this.db.run('DELETE FROM cloud_usage_hourly')
         this.db.run(
-          "UPDATE cloud_sync SET endpoint=?, api_key=?, enabled=?, sync_minutes=?, full_resync=1, last_sync_at=NULL, last_error=NULL, subs_base_hash=NULL, subs_conflict_json=NULL, selected_device='account' WHERE id=1",
+          "UPDATE cloud_sync SET endpoint=?, api_key=?, enabled=?, sync_minutes=?, full_resync=1, last_sync_at=NULL, last_error=NULL, subs_base_hash=NULL, subs_conflict_json=NULL, selected_device='account', pending_prune_clis=NULL WHERE id=1",
           [nextEndpoint, nextApiKey, enabled ? 1 : 0, Number(syncMinutes) > 0 ? Number(syncMinutes) : 60]
         )
       } else {
@@ -893,7 +993,7 @@ export class UsageDb {
   // The flag itself stays SET on disk for the whole pass, so a crash between
   // batches (the first of which already wiped the server with replaceFrom: 0)
   // resumes as a full push on restart.
-  updateCloudSyncState({ lastSyncAt, lastError, fullResync, subsBaseHash, subsConflict } = {}) {
+  updateCloudSyncState({ lastSyncAt, lastError, fullResync, subsBaseHash, subsConflict, pendingPruneClis } = {}) {
     this.getCloudSync() // ensure row
     const sets = []
     const args = []
@@ -902,6 +1002,14 @@ export class UsageDb {
     if (fullResync !== undefined) { sets.push('full_resync=?'); args.push(fullResync ? 1 : 0) }
     if (subsBaseHash !== undefined) { sets.push('subs_base_hash=?'); args.push(subsBaseHash || null) }
     if (subsConflict !== undefined) { sets.push('subs_conflict_json=?'); args.push(subsConflict ? JSON.stringify(subsConflict) : null) }
+    if (pendingPruneClis !== undefined) {
+      const clean = Array.isArray(pendingPruneClis)
+        ? [...new Set(pendingPruneClis.filter((c) => typeof c === 'string' && c.startsWith('litellm:')))]
+        : []
+      sets.push('pending_prune_clis=?')
+      args.push(clean.length ? JSON.stringify(clean) : null)
+      if (clean.length) this.pruneClisGen = (this.pruneClisGen || 0) + 1
+    }
     if (fullResync) this.fullResyncGen = (this.fullResyncGen || 0) + 1
     if (!sets.length) return
     this.db.run(`UPDATE cloud_sync SET ${sets.join(', ')} WHERE id=1`, args)
@@ -930,15 +1038,19 @@ export class UsageDb {
     }))
   }
 
-  // Per-root hourly history for multi-root sources that prune old conversations
-  // independently (AGY CLI + AGY desktop). Falls back to unrooted usage_hourly
-  // rows on first upgrade before usage_root_hourly has been populated.
-  agyHistory() {
+  // Per-root hourly history for local file-backed sources (Claude Code, Codex,
+  // Gemini, AGY) whose transcripts can be pruned or deleted on disk. Falls back
+  // to unrooted usage_hourly rows on first upgrade before usage_root_hourly has
+  // been populated for that CLI.
+  cliHistory(cli) {
+    const target = String(cli || '')
+    if (!target) return []
     const rooted = this.rows(
       `SELECT hour, cli, root, model, input, output, cache_read, cache_create, reasoning, total, cost, turns, parts_json
        FROM usage_root_hourly
-       WHERE cli = 'agy'
-       ORDER BY hour ASC`
+       WHERE cli = ?
+       ORDER BY hour ASC`,
+      [target]
     ).map((r) => {
       let parts = null
       if (r.parts_json) {
@@ -965,7 +1077,11 @@ export class UsageDb {
       }
     })
     if (rooted.length) return rooted
-    return this.hourlySince(0).filter((r) => r.cli === 'agy')
+    return this.hourlySince(0).filter((r) => r.cli === target)
+  }
+
+  agyHistory() {
+    return this.cliHistory('agy')
   }
 
   _nextCursorArchiveTs() {
@@ -1467,8 +1583,44 @@ export class UsageDb {
           const localRows = this.rows(
             'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM usage_hourly'
           )
+          const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
+          const existingCurRows = this.rows(
+            'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+            [curDev.id]
+          )
+          const invalidLitellmModels = new Set()
+          for (const s of this.rows('SELECT provider_id, model, visible, display_name FROM litellm_model_settings')) {
+            const cli = 'litellm:' + s.provider_id
+            if (s.visible === 0) {
+              invalidLitellmModels.add(`${cli}|${s.model}`)
+              if (s.display_name) invalidLitellmModels.add(`${cli}|${s.display_name}`)
+            } else if (s.display_name && s.display_name !== s.model) {
+              invalidLitellmModels.add(`${cli}|${s.model}`)
+            }
+          }
+          const delStmt = this.db.prepare(
+            'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
+          )
+          try {
+            for (const er of existingCurRows) {
+              const fullKey = `${er.hour}|${er.cli}|${er.model}`
+              const isLite = er.cli.startsWith('litellm:')
+              const shouldDrop =
+                localKeySet.has(fullKey) ||
+                this._locallyRemovedKeys?.has(fullKey) ||
+                (isLite &&
+                  (localRows.length > 0 ||
+                    opts?.authoritativeLocal ||
+                    this._deletedLitellmClis?.has(er.cli) ||
+                    invalidLitellmModels.has(`${er.cli}|${er.model}`)))
+              if (shouldDrop) {
+                delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
+              }
+            }
+          } finally {
+            try { delStmt.free() } catch {}
+          }
           if (localRows.length) {
-            this.db.run('DELETE FROM cloud_usage_hourly WHERE key_id = ?', [curDev.id])
             const lStmt = this.db.prepare(
               `INSERT INTO cloud_usage_hourly
                  (key_id, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns)
@@ -1493,40 +1645,6 @@ export class UsageDb {
               }
             } finally {
               try { lStmt.free() } catch {}
-            }
-          } else if (opts?.authoritativeLocal) {
-            this.db.run('DELETE FROM cloud_usage_hourly WHERE key_id = ?', [curDev.id])
-          } else {
-            const existingCurRows = this.rows(
-              'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
-              [curDev.id]
-            )
-            const invalidLitellmModels = new Set()
-            for (const s of this.rows('SELECT provider_id, model, visible, display_name FROM litellm_model_settings')) {
-              const cli = 'litellm:' + s.provider_id
-              if (s.visible === 0) {
-                invalidLitellmModels.add(`${cli}|${s.model}`)
-                if (s.display_name) invalidLitellmModels.add(`${cli}|${s.display_name}`)
-              } else if (s.display_name && s.display_name !== s.model) {
-                invalidLitellmModels.add(`${cli}|${s.model}`)
-              }
-            }
-            const delStmt = this.db.prepare(
-              'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
-            )
-            try {
-              for (const er of existingCurRows) {
-                const fullKey = `${er.hour}|${er.cli}|${er.model}`
-                if (
-                  this._locallyRemovedKeys?.has(fullKey) ||
-                  this._deletedLitellmClis?.has(er.cli) ||
-                  invalidLitellmModels.has(`${er.cli}|${er.model}`)
-                ) {
-                  delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
-                }
-              }
-            } finally {
-              try { delStmt.free() } catch {}
             }
           }
         }
@@ -2971,6 +3089,49 @@ const FALLBACK_MAX_AGE_MS = 30 * 24 * 3600 * 1000
 function windowIsPast(w, now) {
   const end = w?.endMs ?? w?.end
   return Number.isFinite(end) && end <= now
+}
+
+function appendArchivePart(rb, part) {
+  if (!part) return
+  const key = part.dedupKey || null
+  const isSession = typeof key === 'string' && key.startsWith('session:')
+  const hasMin = isSession && Number.isFinite(part.minTs)
+  const hasMax = isSession && Number.isFinite(part.maxTs)
+  const entry = {
+    dedupKey: key,
+    input: part.input || 0,
+    output: part.output || 0,
+    cacheRead: part.cacheRead || 0,
+    cacheCreate: part.cacheCreate || 0,
+    reasoning: part.reasoning || 0,
+    total: part.total || 0,
+    turns: part.turns || 1,
+    ...(hasMin ? { minTs: part.minTs } : {}),
+    ...(hasMax ? { maxTs: part.maxTs } : {}),
+  }
+  if (!key) {
+    rb.parts.push(entry)
+    return
+  }
+  const existing = rb.partsByKey.get(key)
+  if (!existing) {
+    rb.partsByKey.set(key, entry)
+    rb.parts.push(entry)
+    return
+  }
+  if (isSession || key.startsWith('history:')) {
+    existing.input += entry.input
+    existing.output += entry.output
+    existing.cacheRead += entry.cacheRead
+    existing.cacheCreate += entry.cacheCreate
+    existing.reasoning += entry.reasoning
+    existing.total += entry.total
+    existing.turns += entry.turns
+    if (isSession) {
+      if (hasMin) existing.minTs = Number.isFinite(existing.minTs) ? Math.min(existing.minTs, entry.minTs) : entry.minTs
+      if (hasMax) existing.maxTs = Number.isFinite(existing.maxTs) ? Math.max(existing.maxTs, entry.maxTs) : entry.maxTs
+    }
+  }
 }
 
 function mergeCloudStatus(devicesWithStatus) {

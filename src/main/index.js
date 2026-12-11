@@ -3,7 +3,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Store } from './core/store.js'
-import { UsageDb, floorDayLocal } from './core/db.js'
+import { UsageDb, floorDayLocal, ARCHIVED_LOCAL_CLIS } from './core/db.js'
 import { CLI_META, CONFIG_DIR, ensureConfigFile, CONFIG_FILE, loadLanguage, saveLanguage } from './core/paths.js'
 import { createLitellmPoller, listModels } from './core/parsers/litellm.js'
 import { codexResetWindows } from './core/parsers/codex.js'
@@ -179,7 +179,9 @@ async function init() {
   store = new Store({ cachePath: parseCachePath })
   await store.loadCache()
   if (db) {
-    store.seedHistory('agy', db.agyHistory())
+    for (const cli of ARCHIVED_LOCAL_CLIS) {
+      store.seedHistory(cli, db.cliHistory(cli))
+    }
     const legacyRows = db.hourlySince(0).filter((r) => r.cli === 'cursor')
     const records = legacyRows.map((r) => ({ ...r, ts: r.hour, sessionId: 'cloud', project: 'cursor', dedupKey: `cursor-legacy:${r.hour}:${r.model}` }))
     store.files.set('bootstrap:cursor', { parser: cursor, records })

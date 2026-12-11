@@ -222,7 +222,10 @@ export async function performSync({
   }
 
   const now = Date.now()
-  const full = fullOverride || cfg.fullResync
+  const pruneClis = Array.isArray(cfg.pendingPruneClis)
+    ? cfg.pendingPruneClis.filter((c) => typeof c === 'string' && c.startsWith('litellm:'))
+    : []
+  const full = fullOverride || cfg.fullResync || pruneClis.length > 0
   // The full_resync flag stays SET on disk until every batch lands — the first
   // full batch wipes the server with replaceFrom: 0, so a crash mid-loop must
   // resume as a full push on restart, not shrink back to the rolling window.
@@ -230,6 +233,7 @@ export async function performSync({
   // rewritten rows this pass captured too early) apart from the raise being
   // consumed here; see db.updateCloudSyncState.
   const genAtStart = db.fullResyncGen || 0
+  const pruneGenAtStart = db.pruneClisGen || 0
   const rollingStart =
     cfg.lastSyncAt > 0
       ? Math.min(now - RESYNC_WINDOW_MS, Math.max(0, Math.floor((cfg.lastSyncAt - 2 * 3600000) / 3600000) * 3600000))
@@ -260,6 +264,7 @@ export async function performSync({
         body: {
           device,
           replaceFrom: i === 0 ? fromMs : null,
+          ...(i === 0 && pruneClis.length ? { pruneClis } : {}),
           hours: batch,
           status: last ? status : null,
           ...(last
@@ -295,6 +300,8 @@ export async function performSync({
     }
     const clearFull = cfg.fullResync && (db.fullResyncGen || 0) === genAtStart
     if (clearFull) syncPatch.fullResync = false
+    const clearPrune = pruneClis.length > 0 && (db.pruneClisGen || 0) === pruneGenAtStart
+    if (clearPrune) syncPatch.pendingPruneClis = []
 
     const currentSubs = serializeSubscriptionsForCloud(db.listSubscriptions())
     const subsChangedMidFlight = JSON.stringify(currentSubs) !== submittedSubsFingerprint
