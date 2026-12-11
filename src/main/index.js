@@ -883,8 +883,7 @@ function renewalEndMs(renewal) {
 function openRenewal(renewal, now = Date.now()) {
   const end = renewalEndMs(renewal)
   if (!renewal || end == null || end <= now) return null
-  if (renewal.end === end) return renewal
-  return { ...renewal, end, endMs: renewal.endMs ?? end }
+  return { ...renewal, end, endMs: renewal.endMs ?? end, msToRenew: Math.max(0, end - now) }
 }
 
 function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingLive = false } = {}) {
@@ -970,17 +969,14 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
 
   const liveCoveredClis = new Set()
   for (const e of out) {
-    if ((e.windows || []).some((w) => w.source === 'live')) {
+    if (freshLive(e.windows).some((w) => w.source === 'live')) {
       for (const c of entryClis(e)) liveCoveredClis.add(c)
     }
   }
 
   for (const cr of cloudResets) {
     if (usedCloud.has(cr)) continue
-    const fresh = (cr.windows || []).filter((w) => {
-      const end = w?.end ?? w?.endMs
-      return !(Number.isFinite(end) && end <= Date.now())
-    })
+    const fresh = freshLive(cr.windows)
     if (!fresh.length) continue
     const crClis = [...entryClis(cr)]
     if (preferExistingLive && crClis.length > 0 && crClis.every((c) => liveCoveredClis.has(c))) {

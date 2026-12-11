@@ -943,7 +943,7 @@ export function mergeLiveLimits(entries, liveByCli = {}, nowMs = Date.now(), lab
         covered.add(b.cli)
       }
     }
-    const cursorBound = (e.bindings || []).some((b) => b?.cli === 'cursor')
+    const cursorBound = Array.isArray(e.bindings) && e.bindings.length > 0 && e.bindings.every((b) => b?.cli === 'cursor')
     if (!live.length) {
       return {
         ...e,

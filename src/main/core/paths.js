@@ -160,6 +160,24 @@ export function saveAutoLaunch(enabled) {
   return on
 }
 
+// Optional user-provided Cursor session cookie/token (WorkosCursorSessionToken)
+// in config.json (or AIMON_CURSOR_SESSION). Used as a fallback when state.vscdb
+// cannot be decrypted (e.g. macOS, future safe-storage formats, or rejected IDE
+// session tokens).
+export function loadCursorSession() {
+  if (typeof process.env.AIMON_CURSOR_SESSION === 'string') {
+    return process.env.AIMON_CURSOR_SESSION.trim()
+  }
+  try {
+    const cfgPath = process.env.AIMON_CONFIG || CONFIG_FILE
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    const raw = cfg?.cursor?.sessionToken
+    return typeof raw === 'string' ? raw.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
 // Default color for the LiteLLM Settings UI's "add provider" form and for the
 // one-time config.json migration — the single canonical source other than the
 // (necessarily duplicated) literal copies in App.jsx/Report.jsx/Settings.jsx.

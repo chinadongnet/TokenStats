@@ -3179,20 +3179,22 @@ function mergeCloudStatus(devicesWithStatus) {
     return false
   }
 
+  const now = Date.now()
   const mergedResets = []
   for (const d of eligible) {
     for (const r of d.status?.resets || []) {
       if (!r || typeof r !== 'object') continue
       const existing = mergedResets.find((m) => sameResetEntry(m, r))
-      const freshWindows = (r.windows || []).filter((w) => !windowIsPast(w, Date.now()))
+      const freshWindows = (r.windows || []).filter((w) => !windowIsPast(w, now))
+      const freshRenewal = r.renewal && !windowIsPast(r.renewal, now) ? r.renewal : null
       if (!existing) {
-        mergedResets.push({ ...r, windows: freshWindows })
+        mergedResets.push({ ...r, windows: freshWindows, renewal: freshRenewal })
       } else {
         if ((!Array.isArray(existing.windows) || !existing.windows.length) && freshWindows.length) {
           existing.windows = freshWindows
         }
-        if (!existing.renewal && r.renewal) {
-          existing.renewal = r.renewal
+        if (!existing.renewal && freshRenewal) {
+          existing.renewal = freshRenewal
         }
       }
     }
