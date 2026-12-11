@@ -2706,21 +2706,23 @@ export class UsageDb {
             w.periodMs ||
             (period === '5h' ? 5 * 3600 * 1000 : period === 'weekly' ? 7 * 86400 * 1000 : period === 'monthly' ? 30 * 86400 * 1000 : 0)
           const rem = w.remainingPercent ?? w.remainingPct ?? 0
+          const end = w.end ?? w.endMs ?? null
+          const endMs = Number.isFinite(end) ? end : null
           return {
             ...w,
             source: 'live',
-            open: true,
+            open: endMs == null || endMs > now,
             period,
             periodMs,
-            end: w.end ?? w.endMs ?? null,
-            endMs: w.endMs ?? w.end ?? null,
+            end: endMs,
+            endMs,
             remainingPercent: rem,
             remainingPct: rem,
             usedPercent: w.usedPercent ?? Math.max(0, 100 - rem),
             tokens: w.tokens || 0,
             cost: w.cost || 0,
           }
-        }),
+        }).filter((w) => w.open),
         renewal: r.renewal
           ? {
               ...r.renewal,
@@ -3084,6 +3086,11 @@ function roundWeightedBucket(b) {
 
 const FALLBACK_MAX_AGE_MS = 30 * 24 * 3600 * 1000
 
+function windowIsPast(w, now) {
+  const end = w?.endMs ?? w?.end
+  return Number.isFinite(end) && end <= now
+}
+
 function appendArchivePart(rb, part) {
   if (!part) return
   const key = part.dedupKey || null
@@ -3172,19 +3179,22 @@ function mergeCloudStatus(devicesWithStatus) {
     return false
   }
 
+  const now = Date.now()
   const mergedResets = []
   for (const d of eligible) {
     for (const r of d.status?.resets || []) {
       if (!r || typeof r !== 'object') continue
       const existing = mergedResets.find((m) => sameResetEntry(m, r))
+      const freshWindows = (r.windows || []).filter((w) => !windowIsPast(w, now))
+      const freshRenewal = r.renewal && !windowIsPast(r.renewal, now) ? r.renewal : null
       if (!existing) {
-        mergedResets.push({ ...r })
+        mergedResets.push({ ...r, windows: freshWindows, renewal: freshRenewal })
       } else {
-        if ((!Array.isArray(existing.windows) || !existing.windows.length) && Array.isArray(r.windows) && r.windows.length) {
-          existing.windows = r.windows
+        if ((!Array.isArray(existing.windows) || !existing.windows.length) && freshWindows.length) {
+          existing.windows = freshWindows
         }
-        if (!existing.renewal && r.renewal) {
-          existing.renewal = r.renewal
+        if (!existing.renewal && freshRenewal) {
+          existing.renewal = freshRenewal
         }
       }
     }

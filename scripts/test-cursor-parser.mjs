@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import os from 'node:os'
 import path from 'node:path'
 import fsp from 'node:fs/promises'
-import { readAccessToken, cursor, configureCursorArchive } from '../src/main/core/parsers/cursor.js'
+import { DatabaseSync } from 'node:sqlite'
+import { readAccessToken, resolveAccessToken, normalizeSessionToken, cursor, configureCursorArchive } from '../src/main/core/parsers/cursor.js'
 
 const enc = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
 const token = `${enc({ alg: 'none', typ: 'JWT' })}.${enc({ sub: 'user|cursor-test', exp: 4102444800 })}.signature`
@@ -13,6 +14,9 @@ const key = Buffer.from('cursorAuth/accessToken')
 const chunkSize = 256 * 1024
 const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tokenstats-cursor-'))
 const originalFetch = globalThis.fetch
+const originalCursorSession = process.env.AIMON_CURSOR_SESSION
+const originalAimonConfig = process.env.AIMON_CONFIG
+process.env.AIMON_CURSOR_SESSION = ''
 
 try {
   // Put the key across the parser's read boundary and its token in the next
@@ -214,8 +218,73 @@ try {
   const pass3 = await cursor.parseFile(sqliteFile)
   assert.equal(pass3.length, 2, 'pass 3 recovers 75d usage behind the empty month')
 
-  console.log('cursor token reader & gap recovery: ok')
+  assert.equal(pass3.length, 2, 'pass 3 recovers 75d usage behind the empty month')
+
+  // normalizeSessionToken extracts the JWT across cookie/encoded/bare formats.
+  const altSameUserToken = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ sub: 'user|cursor-hs256', exp: 4102444800, time: '1794000000' })}.${'b'.repeat(43)}`
+  const otherUserToken = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc({ sub: 'user|other-account', exp: 4102444800, time: '1794000000' })}.${'c'.repeat(43)}`
+  assert.equal(normalizeSessionToken(`cursor-hs256::${altSameUserToken}`), altSameUserToken)
+  assert.equal(normalizeSessionToken(`cursor-hs256%3A%3A${altSameUserToken}`), altSameUserToken)
+  assert.equal(normalizeSessionToken(`WorkosCursorSessionToken=cursor-hs256%3a%3a${altSameUserToken}; Path=/; HttpOnly`), altSameUserToken)
+  assert.equal(normalizeSessionToken(`Cookie: foo=bar; WorkosCursorSessionToken="cursor-hs256::${altSameUserToken}"; baz=1`), altSameUserToken)
+  assert.equal(normalizeSessionToken(`"${altSameUserToken}"`), altSameUserToken)
+  assert.equal(normalizeSessionToken('not-a-token'), null)
+
+  // config.cursor.sessionToken fallback via AIMON_CONFIG when state.vscdb is
+  // unparseable, expired, or holds an undecryptable cursor-safe-storage row.
+  const cfgPath = path.join(dir, 'config.json')
+  await fsp.writeFile(cfgPath, JSON.stringify({ cursor: { sessionToken: `cursor-hs256%3A%3A${altSameUserToken}` } }))
+  delete process.env.AIMON_CURSOR_SESSION
+  process.env.AIMON_CONFIG = cfgPath
+  assert.equal(await readAccessToken(missing), null, 'readAccessToken stays scoped to state.vscdb')
+  assert.equal(await resolveAccessToken(missing), altSameUserToken, 'resolveAccessToken falls back to config.cursor.sessionToken')
+
+  const expiredOnlyFile = path.join(dir, 'expired-only.vscdb')
+  await fsp.writeFile(expiredOnlyFile, Buffer.concat([key, Buffer.from(`\0${expiredToken}\0`)]))
+  assert.equal(await resolveAccessToken(expiredOnlyFile), altSameUserToken, 'unexpired config session overrides expired file token')
+  assert.equal(await resolveAccessToken(sqliteFile), hs256Token, 'unexpired file token takes priority over config session')
+
+  const encDbFile = path.join(dir, 'encrypted-itemtable.vscdb')
+  const encDb = new DatabaseSync(encDbFile)
+  encDb.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)')
+  encDb.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('cursorAuth/accessToken', 'cursor-safe-storage:v1:bm90LWEtdmFsaWQtY2lwaGVydGV4dA==')
+  encDb.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run('stale/copy', `cursorAuth/accessToken\0${token}\0`)
+  encDb.close()
+  assert.equal(await readAccessToken(encDbFile), null, 'undecryptable safe-storage row must not fall through to stale raw scan bytes')
+  assert.equal(await resolveAccessToken(encDbFile), altSameUserToken, 'encrypted safe-storage row falls back to config.cursor.sessionToken')
+
+  // HTTP 401 on the primary file token retries once with a distinct same-user
+  // config.cursor.sessionToken, and never retries across different users.
+  const seenCookies = []
+  configureCursorArchive({ load: () => [], save: () => {} })
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    const cookie = String(init?.headers?.Cookie || '')
+    if (u.includes('/api/usage-summary')) return new Response('{}', { status: 200 })
+    seenCookies.push(cookie)
+    if (cookie.includes(hs256Token)) return new Response('unauthorized', { status: 401 })
+    return new Response(
+      `Date,Kind,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens\n"${new Date(oneDayAgo).toISOString()}","Included","claude-4.6-opus-max-thinking","0","100","0","50","150"`,
+      { status: 200 }
+    )
+  }
+  const retriedRecs = await cursor.parseFile(sqliteFile)
+  assert.equal(seenCookies.length, 2, '401 on file token must retry once with same-user fallback session')
+  assert.equal(retriedRecs.length, 1)
+
+  seenCookies.length = 0
+  await fsp.writeFile(cfgPath, JSON.stringify({ cursor: { sessionToken: `other-account::${otherUserToken}` } }))
+  configureCursorArchive({ load: () => [], save: () => {} })
+  const crossUserRecs = await cursor.parseFile(sqliteFile)
+  assert.equal(seenCookies.length, 1, '401 on file token must NOT retry with a different account session')
+  assert.equal(crossUserRecs.length, 0)
+
+  console.log('cursor token reader, session fallback & gap recovery: ok')
 } finally {
+  if (originalCursorSession === undefined) delete process.env.AIMON_CURSOR_SESSION
+  else process.env.AIMON_CURSOR_SESSION = originalCursorSession
+  if (originalAimonConfig === undefined) delete process.env.AIMON_CONFIG
+  else process.env.AIMON_CONFIG = originalAimonConfig
   globalThis.fetch = originalFetch
   await fsp.rm(dir, { recursive: true, force: true })
 }

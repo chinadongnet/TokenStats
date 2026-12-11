@@ -875,19 +875,22 @@ export function computeResetWindows(subs, records, nowMs = Date.now(), index = n
 // swallow future-stamped records. Without records the counters stay 0, which is
 // what the pre-usage callers still get.
 function toLiveWindow(w, nowMs, rs = null) {
-  const periodMs = (w.windowMinutes || 0) * 60000
-  const end = w.resetsAt ?? null
+  const end = Number.isFinite(w.cycleEnd) ? w.cycleEnd : (w.resetsAt ?? null)
+  const start = Number.isFinite(w.cycleStart) ? w.cycleStart : null
+  const periodMs = start != null && end != null ? end - start : (w.windowMinutes || 0) * 60000
   let usage = { tokens: 0, cost: 0, turns: 0 }
-  if (rs && rs.length && periodMs > 0) {
-    const wEnd = end != null ? end : nowMs
-    usage = usageIn(rs, wEnd - periodMs, Math.min(wEnd, nowMs))
+  if (rs && rs.length && periodMs > 0 && end != null) {
+    const wStart = start != null ? start : end - periodMs
+    usage = usageIn(rs, wStart, Math.min(end, nowMs))
   }
+  const open = end == null || end > nowMs
   return {
     period: w.label,
     source: 'live',
-    open: end == null || end > nowMs,
-    // Derived, not reported — kept so the UI can say what range the usage covers.
-    start: end != null && periodMs > 0 ? end - periodMs : null,
+    open,
+    // Exact billingCycleStart/End when the API sent them. Otherwise the start
+    // is derived from the reported window length.
+    start: start != null ? start : end != null && periodMs > 0 ? end - periodMs : null,
     end,
     periodMs,
     msToReset: end != null ? Math.max(0, end - nowMs) : null,
@@ -897,13 +900,31 @@ function toLiveWindow(w, nowMs, rs = null) {
   }
 }
 
+function cursorApiRenewal(windows, nowMs) {
+  const month = (windows || []).find(
+    (w) => w.source === 'live' && w.period === 'monthly' && w.open && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > nowMs
+  )
+  if (!month) return null
+  return {
+    start: month.start,
+    end: month.end,
+    periodMs: month.end - month.start,
+    msToRenew: Math.max(0, month.end - nowMs),
+    tokens: month.tokens || 0,
+    cost: month.cost || 0,
+    turns: month.turns || 0,
+  }
+}
+
 // Overlay live per-CLI quota onto the estimated reset windows. For a plan bound
 // to a CLI that reports live data, each live window REPLACES that plan's
 // same-period estimate (unmatched live windows are appended); the plan's other
 // windows stay estimates. Plans bound to no live-capable CLI come back unchanged
 // with every window tagged `source:'estimate'`. Live data for a CLI that no plan
 // covers becomes its own synthetic entry so it still shows even before the user
-// configures a subscription. Billing `renewal` is never touched.
+// configures a subscription. A Cursor plan's billing `renewal` uses the API
+// cycle when that cycle is still open, and is omitted when it is not — the
+// subscription anchor is local midnight and is not Cursor's reset clock.
 //
 //   liveByCli — { <cli>: [ window, … ] } as returned by e.g. codexResetWindows()
 //   labels    — { <cli>: 'Display Name' } for the synthetic entries' names
@@ -922,8 +943,14 @@ export function mergeLiveLimits(entries, liveByCli = {}, nowMs = Date.now(), lab
         covered.add(b.cli)
       }
     }
+    const cursorBound = Array.isArray(e.bindings) && e.bindings.length > 0 && e.bindings.every((b) => b?.cli === 'cursor')
     if (!live.length) {
-      return { ...e, windows: (e.windows || []).map((w) => ({ ...w, source: 'estimate' })), source: 'estimate' }
+      return {
+        ...e,
+        windows: (e.windows || []).map((w) => ({ ...w, source: 'estimate' })),
+        source: 'estimate',
+        ...(cursorBound ? { renewal: null } : {}),
+      }
     }
     const byPeriod = new Map(live.map((w) => [w.label, w]))
     const windows = (e.windows || []).map((w) =>
@@ -931,8 +958,10 @@ export function mergeLiveLimits(entries, liveByCli = {}, nowMs = Date.now(), lab
     )
     const estPeriods = new Set((e.windows || []).map((w) => w.period))
     for (const w of live) if (!estPeriods.has(w.label)) windows.push(toLiveWindow(w, nowMs, rs))
-    windows.sort((a, b) => (a.periodMs || 0) - (b.periodMs || 0))
-    return { ...e, windows, source: 'live' }
+    const openWindows = windows.filter((w) => w.source !== 'live' || w.open !== false)
+    openWindows.sort((a, b) => (a.periodMs || 0) - (b.periodMs || 0))
+    const renewal = cursorBound ? cursorApiRenewal(openWindows, nowMs) : e.renewal
+    return { ...e, windows: openWindows, source: 'live', renewal }
   })
   for (const [cli, ws] of Object.entries(liveByCli)) {
     if (!ws || !ws.length || covered.has(cli)) continue

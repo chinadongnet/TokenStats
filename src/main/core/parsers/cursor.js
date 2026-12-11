@@ -1,8 +1,12 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 import initSqlJs from 'sql.js'
-import { CLI_ROOTS, CONFIG_DIR } from '../paths.js'
+import { CLI_ROOTS, CONFIG_DIR, loadCursorSession } from '../paths.js'
+import { withSqliteBtreeReader } from '../sqliteBtree.js'
 
 // Cursor's IDE keeps a local chat/composer db (state.vscdb, table cursorDiskKV)
 // but — verified 2026-07 by raw-scanning the whole db + WAL for token fields —
@@ -185,14 +189,227 @@ async function scanFileForToken(file, { scanAll = false } = {}) {
   }
 }
 
+const SAFE_STORAGE_SCHEME = 'cursor-safe-storage:'
+const SAFE_STORAGE_PREFIX = 'cursor-safe-storage:v1:'
+const DPAPI_TIMEOUT_MS = 10000
+
+export function normalizeSessionToken(raw) {
+  let text = String(raw || '').trim()
+  if (!text) return null
+  if (/^cookie\s*:/i.test(text)) {
+    text = text.replace(/^cookie\s*:/i, '').trim()
+  }
+  const cookieMatch = text.match(/(?:^|;\s*)WorkosCursorSessionToken=([^;]+)/i)
+  if (cookieMatch) {
+    text = cookieMatch[1].trim()
+  } else if (text.includes(';')) {
+    text = text.split(';')[0].trim()
+  }
+  text = text.replace(/^["']|["']$/g, '').trim()
+  if (/%3A%3A/i.test(text)) {
+    text = text.split(/%3A%3A/i).pop().trim()
+  } else if (text.includes('::')) {
+    text = text.split('::').pop().trim()
+  }
+  if (text.includes('%')) {
+    try {
+      text = decodeURIComponent(text).trim()
+    } catch {
+      // keep raw text if it contains a literal percent sign
+    }
+  }
+  return normalizeJwt(text)
+}
+
+function cursorLocalStatePath() {
+  const home = os.homedir()
+  if (process.platform === 'win32') return path.join(home, 'AppData', 'Roaming', 'Cursor', 'Local State')
+  if (process.platform === 'darwin') return path.join(home, 'Library', 'Application Support', 'Cursor', 'Local State')
+  return path.join(home, '.config', 'Cursor', 'Local State')
+}
+
+function findCursorLocalStatePath(file) {
+  const candidates = []
+  if (file) {
+    candidates.push(path.resolve(path.dirname(file), '..', '..', 'Local State'))
+  }
+  const fallback = cursorLocalStatePath()
+  if (!candidates.includes(fallback)) candidates.push(fallback)
+  return candidates.find((p) => fs.existsSync(p)) || fallback
+}
+
+function cellText(value) {
+  if (typeof value === 'string') return value
+  if (Buffer.isBuffer(value)) return value.toString('utf8')
+  return ''
+}
+
+// Cursor's os_crypt key is DPAPI-wrapped in Local State. The cell value is
+// base64(v10 || 12-byte nonce || ciphertext || 16-byte GCM tag). Decrypt in
+// memory only; never log the key, blob, or plaintext.
+function dpapiUnprotect(blob) {
+  const script = `
+$ErrorActionPreference = 'Stop'
+$b64 = [Console]::In.ReadToEnd().Trim()
+$bytes = [Convert]::FromBase64String($b64)
+Add-Type -AssemblyName System.Security
+$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+[Console]::Out.Write([Convert]::ToBase64String($plain))
+`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { windowsHide: true })
+    const out = []
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(value)
+    }
+    const timer = setTimeout(() => {
+      try { ps.kill() } catch {}
+      const err = new Error('dpapi timed out')
+      err.name = 'DpapiTimeout'
+      finish(reject, err)
+    }, DPAPI_TIMEOUT_MS)
+    ps.stdout.on('data', (d) => out.push(d))
+    ps.stderr.on('data', () => {})
+    ps.stdin.on('error', () => {})
+    ps.on('error', () => {
+      const err = new Error('dpapi spawn failed')
+      err.name = 'DpapiSpawnFailed'
+      finish(reject, err)
+    })
+    ps.on('close', (code) => {
+      if (code !== 0) {
+        const err = new Error('dpapi failed')
+        err.name = 'DpapiFailed'
+        finish(reject, err)
+        return
+      }
+      try {
+        finish(resolve, Buffer.from(Buffer.concat(out).toString('utf8').trim(), 'base64'))
+      } catch {
+        const err = new Error('dpapi output invalid')
+        err.name = 'DpapiOutputInvalid'
+        finish(reject, err)
+      }
+    })
+    ps.stdin.write(blob.toString('base64'))
+    ps.stdin.end()
+  })
+}
+
+function decryptV10(blob, key) {
+  if (blob.length < 31 || blob.subarray(0, 3).toString('utf8') !== 'v10' || key.length !== 32) return null
+  const nonce = blob.subarray(3, 15)
+  const tag = blob.subarray(blob.length - 16)
+  const data = blob.subarray(15, blob.length - 16)
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce)
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8')
+}
+
+async function decryptSafeStorageToken(stored, file) {
+  if (process.platform !== 'win32' || !stored.startsWith(SAFE_STORAGE_PREFIX)) return null
+  let aesKey = null
+  try {
+    const packed = Buffer.from(stored.slice(SAFE_STORAGE_PREFIX.length), 'base64')
+    const state = JSON.parse(fs.readFileSync(findCursorLocalStatePath(file), 'utf8'))
+    const wrapped = Buffer.from(state?.os_crypt?.encrypted_key || '', 'base64')
+    if (wrapped.subarray(0, 5).toString('utf8') !== 'DPAPI') return null
+    aesKey = await dpapiUnprotect(wrapped.subarray(5))
+    const plain = decryptV10(packed, aesKey)
+    if (!plain) return null
+    const trimmed = plain.trim()
+    if (trimmed.startsWith('eyJ')) return normalizeJwt(trimmed)
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      const walk = (node) => {
+        if (typeof node === 'string' && node.trim().startsWith('eyJ')) return normalizeJwt(node.trim())
+        if (!node || typeof node !== 'object') return null
+        for (const v of Object.values(node)) {
+          const hit = walk(v)
+          if (hit) return hit
+        }
+        return null
+      }
+      return walk(JSON.parse(trimmed))
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    aesKey?.fill?.(0)
+  }
+}
+
+async function readItemTableAccessToken(file) {
+  const opened = await withSqliteBtreeReader(file, async ({ tables, scanTable }) => {
+    const item = tables.get('ItemTable')
+    if (!item) return ''
+    let value = ''
+    const ok = await scanTable(item.rootPage, (_rowid, vals) => {
+      if (cellText(vals[0]) !== 'cursorAuth/accessToken') return false
+      value = cellText(vals[1])
+      return true
+    })
+    return ok ? value : null
+  })
+  if (!opened?.ok) return { token: null, encrypted: false }
+  const stored = opened.value || ''
+  if (stored.startsWith(SAFE_STORAGE_SCHEME)) {
+    return { token: await decryptSafeStorageToken(stored, file), encrypted: true }
+  }
+  if (stored.startsWith('eyJ')) return { token: normalizeJwt(stored.trim()), encrypted: false }
+  return { token: null, encrypted: false }
+}
+
 export async function readAccessToken(file) {
+  // ItemTable plus WAL frames. Current Cursor builds store the session as
+  // cursor-safe-storage ciphertext, which the byte scan below cannot read.
+  let tableExpired = null
+  try {
+    const tableRes = await readItemTableAccessToken(file)
+    if (tableRes.token) {
+      if (!isTokenExpired(decodeJwt(tableRes.token))) return tableRes.token
+      tableExpired = tableRes.token
+    }
+    // B-tree + committed WAL already resolved an encrypted record; avoid
+    // scanning up to 512 MiB of state.vscdb for stale plaintext pages.
+    if (tableRes.encrypted) return tableExpired
+  } catch {
+    // Fall through to the plaintext JWT scan.
+  }
   // Check the WAL first: when Cursor refreshes its auth session while running,
   // the new ItemTable page lands in state.vscdb-wal before checkpointing to
   // state.vscdb. WAL frames are append-only, so scanAll picks the newest one.
   const walToken = await scanFileForToken(file + '-wal', { scanAll: true })
   if (walToken && !isTokenExpired(decodeJwt(walToken))) return walToken
   const dbToken = await scanFileForToken(file, { scanAll: false })
-  return dbToken || walToken
+  return dbToken || walToken || tableExpired
+}
+
+async function resolveAccessTokenPair(file) {
+  const fileToken = await readAccessToken(file)
+  const fileValid = Boolean(fileToken && !isTokenExpired(decodeJwt(fileToken)))
+  const configToken = normalizeSessionToken(loadCursorSession())
+  const configValid = Boolean(configToken && !isTokenExpired(decodeJwt(configToken)))
+  if (fileValid) {
+    return {
+      token: fileToken,
+      fallbackToken: configValid && configToken !== fileToken ? configToken : null,
+    }
+  }
+  if (configValid) {
+    return { token: configToken, fallbackToken: null }
+  }
+  return { token: fileToken || configToken || null, fallbackToken: null }
+}
+
+export async function resolveAccessToken(file) {
+  const { token } = await resolveAccessTokenPair(file)
+  return token
 }
 
 // Minimal CSV line parser. The export quotes data-row fields ("a","b") but
@@ -372,19 +589,24 @@ async function fetchUsageCsv(token, fromMs = 0, { backfillBeforeMs = 0, recentFr
 // carries the plan's billing cycle and % consumed — `totalPercentUsed` is the
 // "Total" figure on that page (auto/api are its sub-breakdowns). Returned in the
 // standard live-window shape so it can overlay the Cursor plan's monthly window.
-function parseUsageSummary(json) {
+function parseUsageSummary(json, nowMs = Date.now()) {
   const p = json?.individualUsage?.plan
   if (!p || typeof p.totalPercentUsed !== 'number') return []
   const used = Math.max(0, Math.min(100, p.totalPercentUsed))
   const start = Date.parse(json.billingCycleStart)
   const end = Date.parse(json.billingCycleEnd)
+  // A missing or already-finished cycle is not a live window. Callers hide it
+  // instead of keeping the previous device's reset time.
+  if (!Number.isFinite(end) || end <= nowMs) return []
   return [
     {
       label: 'monthly',
-      windowMinutes: Number.isFinite(start) && Number.isFinite(end) ? Math.round((end - start) / 60000) : 43200,
+      windowMinutes: Number.isFinite(start) ? Math.round((end - start) / 60000) : 43200,
       usedPercent: used,
       remainingPercent: Math.max(0, 100 - used),
-      resetsAt: Number.isFinite(end) ? end : null,
+      resetsAt: end,
+      cycleStart: Number.isFinite(start) ? start : null,
+      cycleEnd: end,
     },
   ]
 }
@@ -453,7 +675,8 @@ async function loadDefaultArchive(userId) {
 // overlay the Cursor plan's Quota window.
 let latestWindows = []
 export function cursorResetWindows() {
-  return latestWindows
+  const now = Date.now()
+  return latestWindows.filter((w) => w.resetsAt == null || w.resetsAt > now)
 }
 
 function recordsEqual(a, b) {
@@ -483,7 +706,7 @@ function recordsEqual(a, b) {
   return true
 }
 
-async function getCloudRecords(token) {
+async function getCloudRecords(token, fallbackToken = null) {
   const payload = decodeJwt(token)
   const userId = payload?.sub ? String(payload.sub) : 'unknown'
   const tagUser = (rows, backfillMs = 0) => {
@@ -546,10 +769,24 @@ async function getCloudRecords(token) {
         : 0
     const fromMs = backfillBeforeMs > 0 ? 0 : recentFromMs
     const fetchStartedAt = Date.now()
-    const [usage, summary] = await Promise.allSettled([
+    let [usage, summary] = await Promise.allSettled([
       fetchUsageCsv(token, fromMs, { backfillBeforeMs, recentFromMs }),
       fetchUsageSummary(token),
     ])
+    const fallbackPayload = fallbackToken && fallbackToken !== token ? decodeJwt(fallbackToken) : null
+    const fallbackUserId = fallbackPayload?.sub ? String(fallbackPayload.sub) : null
+    if (
+      usage.status === 'rejected' &&
+      [401, 403].includes(usage.reason?.status) &&
+      fallbackPayload &&
+      fallbackUserId === userId &&
+      !isTokenExpired(fallbackPayload)
+    ) {
+      ;[usage, summary] = await Promise.allSettled([
+        fetchUsageCsv(fallbackToken, fromMs, { backfillBeforeMs, recentFromMs }),
+        fetchUsageSummary(fallbackToken),
+      ])
+    }
     if (usage.status === 'fulfilled') {
       const { rows: fetchedRows, olderRange, replacedFromMs, backfillBeforeMs: nextBackfill } = usage.value
       const byKey = new Map()
@@ -603,12 +840,12 @@ export const cursor = {
   forceRefresh: forceRefreshCursor,
   match: (file) => path.basename(file) === 'state.vscdb',
   async parseFile(file) {
-    const token = await readAccessToken(file)
+    const { token, fallbackToken } = await resolveAccessTokenPair(file)
     if (!token) {
       activeUserId = null
       archive.activate?.(null)
       throw new Error('Cursor access token unavailable')
     }
-    return getCloudRecords(token)
+    return getCloudRecords(token, fallbackToken)
   },
 }

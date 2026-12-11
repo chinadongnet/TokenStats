@@ -872,6 +872,20 @@ function recordsForView(deviceId = null) {
   return db.recordsForDevice(eff, localRecs)
 }
 
+function renewalEndMs(renewal) {
+  const end = renewal?.end ?? renewal?.endMs
+  return Number.isFinite(end) ? end : null
+}
+
+// Keep a cloud renewal while its end is still ahead. A Cursor plan with no
+// local live cycle has its renewal cleared; the account overlay must then
+// keep the other device's still-open renewal with the remote quota.
+function openRenewal(renewal, now = Date.now()) {
+  const end = renewalEndMs(renewal)
+  if (!renewal || end == null || end <= now) return null
+  return { ...renewal, end, endMs: renewal.endMs ?? end, msToRenew: Math.max(0, end - now) }
+}
+
 function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingLive = false } = {}) {
   const usedCloud = new Set()
   const entryClis = (item) =>
@@ -932,29 +946,38 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
     return pickBest(bySyntheticCli)
   }
 
+  const freshLive = (ws) =>
+    (ws || []).filter((w) => {
+      const end = w?.end ?? w?.endMs
+      return !(Number.isFinite(end) && end <= Date.now())
+    })
   const out = baseEntries.map((e) => {
     const cr = findMatchingCloud(e)
     if (cr) usedCloud.add(cr)
-    if (preferExistingLive && (e.windows || []).some((w) => w.source === 'live')) {
+    if (preferExistingLive && freshLive(e.windows).some((w) => w.source === 'live')) {
       return e
     }
-    if (cr && Array.isArray(cr.windows) && cr.windows.length) {
-      return { ...e, windows: cr.windows, renewal: e.renewal || cr.renewal }
+    const fresh = freshLive(cr?.windows)
+    if (cr && fresh.length) {
+      // Local live data sets e.renewal from the API. When that is missing,
+      // keep the other device's still-open renewal so the countdown and
+      // cycle-value row stay with the remote quota windows.
+      return { ...e, windows: fresh, renewal: e.renewal || openRenewal(cr.renewal) }
     }
     return e
   })
 
   const liveCoveredClis = new Set()
   for (const e of out) {
-    if ((e.windows || []).some((w) => w.source === 'live')) {
+    if (freshLive(e.windows).some((w) => w.source === 'live')) {
       for (const c of entryClis(e)) liveCoveredClis.add(c)
     }
   }
 
   for (const cr of cloudResets) {
     if (usedCloud.has(cr)) continue
-    const hasLiveWindows = Array.isArray(cr.windows) && cr.windows.length > 0
-    if (!hasLiveWindows) continue
+    const fresh = freshLive(cr.windows)
+    if (!fresh.length) continue
     const crClis = [...entryClis(cr)]
     if (preferExistingLive && crClis.length > 0 && crClis.every((c) => liveCoveredClis.has(c))) {
       continue
@@ -970,8 +993,8 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
       name: cr.name || cr.planName || 'Plan',
       monthlyUsd: Number(cr.monthlyUsd) || 0,
       bindings,
-      windows: cr.windows,
-      renewal: cr.renewal || null,
+      windows: fresh,
+      renewal: openRenewal(cr.renewal),
     })
   }
   return out
