@@ -148,6 +148,7 @@ header {
 .ptot { white-space: nowrap; font-variant-numeric: tabular-nums; text-align: right; }
 .ptot > b { font-size: 13px; font-weight: 600; }
 .ptot .pc { color: var(--cost); font-size: 11px; margin-left: 5px; }
+.perr { margin-top: 6px; font-size: 11px; line-height: 1.35; color: var(--crit); }
 
 /* live = real numbers from the CLI's own usage report; manual = estimate */
 .src { flex: none; font-size: 8px; text-transform: uppercase; letter-spacing: .05em; font-weight: 600;

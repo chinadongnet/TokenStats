@@ -786,10 +786,12 @@ export class Store extends EventEmitter {
     await Promise.all(
       this.pollers.map(async (p) => {
         try {
-          const records = await (force && p.forceRefresh ? p.forceRefresh() : p.poll({ slackMs }))
           const key = `poller:${p.cli}`
           const prev = this.files.get(key)
-          if (!prev || prev.records !== records) changed = true
+          const prevStatus = prev?.parser?.lastError?.status ?? null
+          const records = await (force && p.forceRefresh ? p.forceRefresh() : p.poll({ slackMs }))
+          const nextStatus = p.lastError?.status ?? null
+          if (!prev || prev.records !== records || prevStatus !== nextStatus) changed = true
           this.files.set(key, { parser: p, size: 0, mtimeMs: Date.now(), state: {}, records })
         } catch (err) {
           console.warn(`poller ${p.cli} failed:`, err?.message || err)
@@ -1191,7 +1193,7 @@ export class Store extends EventEmitter {
     const pollerStamp = this.pollers
       .map((p) => {
         const lc = p.liveCandidate?.()
-        return `${p.cli}|${p.meta?.label || ''}|${p.meta?.color || ''}|${lc?.ts || 0}|${lc?.model || ''}`
+        return `${p.cli}|${p.meta?.label || ''}|${p.meta?.color || ''}|${lc?.ts || 0}|${lc?.model || ''}|${p.lastError?.status || 0}`
       })
       .join('\n')
     if (
@@ -1363,7 +1365,12 @@ export class Store extends EventEmitter {
         : null,
       // Active LiteLLM providers, for the renderer to merge onto its 5 fixed
       // built-in CLI entries so each shows up as its own labeled/colored row.
-      providers: this.pollers.map((p) => ({ id: p.cli, label: p.meta.label, color: p.meta.color })),
+      providers: this.pollers.map((p) => ({
+        id: p.cli,
+        label: p.meta.label,
+        color: p.meta.color,
+        ...(p.lastError?.status ? { error: { status: p.lastError.status } } : {}),
+      })),
     }
     this._snapshotMemo = {
       tzKey,
