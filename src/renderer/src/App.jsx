@@ -533,7 +533,14 @@ export default function App() {
   // Cards only for CLIs with usage in this scope (a subscription with zero usage
   // in the range is hidden). Live-quota plans sort first, then by total.
   const hasLive = (c) => (planByCli.get(c)?.windows || []).some((w) => w.source === 'live')
-  const cliOrder = ORDER.filter((c) => (per[c]?.total || 0) > 0).sort((a, b) => {
+  // A rejected LiteLLM admin key has no fresh rows, so the day/week/month
+  // totals stay 0 and the card would vanish — the same look as "no usage".
+  // Keep that provider on screen and say the key was rejected.
+  const providerError = new Map()
+  for (const p of snap.providers || []) {
+    if (p?.error?.status) providerError.set(p.id, p.error.status)
+  }
+  const cliOrder = ORDER.filter((c) => (per[c]?.total || 0) > 0 || providerError.has(c)).sort((a, b) => {
     const d = (hasLive(b) ? 1 : 0) - (hasLive(a) ? 1 : 0)
     return d || (per[b]?.total || 0) - (per[a]?.total || 0)
   })
@@ -688,6 +695,7 @@ export default function App() {
           {cliOrder.map((c) => {
             const d = per[c] || { total: 0, cost: 0, count: 0 }
             const meta = CLI[c] || FALLBACK_META(c)
+            const authStatus = providerError.get(c)
             const plan = planByCli.get(c)
             const live = !!(plan && plan.windows.some((w) => w.source === 'live'))
             const ms = modelsByCli.get(c) || []
@@ -744,6 +752,9 @@ export default function App() {
                     </div>
                   )
                 })()}
+                {authStatus && (
+                  <div className="perr">{t('app.litellmAuth', { status: authStatus })}</div>
+                )}
                 {live && <QuotaBig plan={plan} now={now} color={meta.color} />}
                 {ms.length > 0 && <ModelBar models={ms} color={meta.color} />}
               </div>
