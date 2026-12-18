@@ -10,6 +10,7 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "start": "electron-vite preview",
+    "test:codex": "node scripts/test-codex-local.mjs",
     "test:cursor": "node scripts/test-cursor-parser.mjs",
     "test:live": "node scripts/test-live-sources.mjs",
     "test:perf": "node scripts/test-perf-cache.mjs",
@@ -23,6 +24,7 @@
   },
   "dependencies": {
     "chokidar": "^4.0.3",
+    "fzstd": "^0.1.1",
     "sql.js": "^1.14.1"
   },
   "devDependencies": {

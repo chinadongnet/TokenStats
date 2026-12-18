@@ -3,6 +3,10 @@ import { CLI_ROOTS } from '../paths.js'
 
 // Codex CLI writes append-only JSONL "rollout" files at:
 //   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl
+// Newer builds compress those rollouts to rollout-*.jsonl.zst and leave no
+// plain .jsonl behind. Codex desktop on macOS also records ambient
+// generations only in ~/Library/Logs/com.openai.codex as
+// `ephemeral_generation_token_usage` lines, with no rollout file at all.
 // Token usage arrives as `event_msg` records of type `token_count`. The
 // payload carries a cumulative `total_token_usage` and a per-turn
 // `last_token_usage`.
@@ -80,13 +84,66 @@ export function codexResetWindows() {
   return [...byWindow.values()].sort((a, b) => a.windowMinutes - b.windowMinutes)
 }
 
+// Shared identity for one turn. Plain .jsonl and .jsonl.zst of the same
+// rollout, a rotated desktop log, and an ephemeral line that repeats a
+// rollout turn all carry the same timestamp, model, and token total.
+export function codexTurnKey(ts, model, total) {
+  return `codex|turn|${ts}|${model}|${total}`
+}
+
+function numField(line, name) {
+  const m = line.match(new RegExp(`(?:^|\\s)${name}=(-?\\d+(?:\\.\\d+)?)(?:\\s|$)`))
+  return m ? Number(m[1]) : 0
+}
+
+function wordField(line, name) {
+  const m = line.match(new RegExp(`(?:^|\\s)${name}=([A-Za-z0-9_.:/-]+)`))
+  return m ? m[1] : ''
+}
+
+// One desktop log line is one generation. totalTokens already includes
+// cached input; reasoningOutputTokens is a subset of outputTokens.
+function parseEphemeralLine(line) {
+  const tm = line.match(/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/)
+  const ts = tm ? Date.parse(tm[1]) : NaN
+  if (!Number.isFinite(ts)) return null
+  const inputTokens = numField(line, 'inputTokens')
+  const output = numField(line, 'outputTokens')
+  const cacheRead = numField(line, 'cachedInputTokens')
+  const reasoning = numField(line, 'reasoningOutputTokens')
+  const total = numField(line, 'totalTokens') || inputTokens + output
+  if (total === 0 && inputTokens === 0 && output === 0) return null
+  const model = wordField(line, 'model') || 'codex'
+  const feature = wordField(line, 'feature') || 'ephemeral'
+  return {
+    cli: 'codex',
+    ts,
+    model,
+    sessionId: `ephemeral:${feature}`,
+    project: feature,
+    input: Math.max(0, inputTokens - cacheRead),
+    output,
+    cacheRead,
+    cacheCreate: 0,
+    reasoning,
+    total,
+    dedupKey: codexTurnKey(ts, model, total),
+  }
+}
+
 export const codex = {
   cli: 'codex',
   roots: CLI_ROOTS.codex,
   kind: 'jsonl',
-  match: (file) => path.basename(file).startsWith('rollout-') && file.endsWith('.jsonl'),
+  match: (file) => {
+    const base = path.basename(file)
+    if (base.startsWith('rollout-') && (base.endsWith('.jsonl') || base.endsWith('.jsonl.zst'))) return true
+    if (!base.endsWith('.log')) return false
+    return file.replace(/\\/g, '/').includes('/com.openai.codex/')
+  },
 
   parseLine(line, state, file) {
+    if (line.includes('ephemeral_generation_token_usage')) return parseEphemeralLine(line)
     // Skip tool outputs / user messages without running JSON.parse.
     if (
       !line.includes('"token_count"') &&
@@ -143,11 +200,13 @@ export const codex = {
       const total = d('total')
       state.cum = curr
       if (total === 0 && input === 0 && output === 0) return null
+      const ts = obj.timestamp ? Date.parse(obj.timestamp) : Date.now()
+      const model = state.model || 'gpt-5-codex'
       return {
         cli: 'codex',
-        ts: obj.timestamp ? Date.parse(obj.timestamp) : Date.now(),
-        model: state.model || 'gpt-5-codex',
-        sessionId: state.sessionId || path.basename(file),
+        ts,
+        model,
+        sessionId: state.sessionId || path.basename(file).replace(/\.jsonl(?:\.zst)?$/, ''),
         project: state.cwd ? path.basename(state.cwd) : path.basename(file),
         input: input - cacheRead, // non-cached portion, to mirror other CLIs
         output,
@@ -155,6 +214,9 @@ export const codex = {
         cacheCreate: 0,
         reasoning,
         total, // already includes cached input + reasoning output
+        // Same key as a desktop ephemeral line for this exact turn, and the
+        // same key for the plain .jsonl and .jsonl.zst copies of one rollout.
+        dedupKey: codexTurnKey(ts, model, total),
       }
     }
     return null
