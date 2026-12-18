@@ -49,6 +49,18 @@ const AGY_LOCAL_ROOTS =
       ? [AGY_DESKTOP_ROOT]
       : [AGY_CLI_ROOT, AGY_DESKTOP_ROOT]
 
+// Codex desktop (macOS) writes ambient/ephemeral generations only to its
+// log files, not to ~/.codex/sessions. AIMON_CODEX_LOG_ROOT="" disables it.
+function codexDesktopLogRoot() {
+  if (process.env.AIMON_CODEX_LOG_ROOT === '') return null
+  if (process.env.AIMON_CODEX_LOG_ROOT) return process.env.AIMON_CODEX_LOG_ROOT
+  if (process.platform === 'darwin') {
+    return path.join(home, 'Library', 'Logs', 'com.openai.codex')
+  }
+  return null
+}
+const CODEX_LOG_ROOT = codexDesktopLogRoot()
+
 const PRIMARY = {
   claude: process.env.AIMON_CLAUDE_ROOT || path.join(home, '.claude', 'projects'),
   codex: process.env.AIMON_CODEX_ROOT || path.join(home, '.codex', 'sessions'),
@@ -186,7 +198,7 @@ export const LITELLM_DEFAULT_COLOR = '#f59e0b'
 // All roots to scan per CLI: local first, then extra dirs from other devices.
 export const CLI_ROOTS = {
   claude: [PRIMARY.claude, ...extra.claude],
-  codex: [PRIMARY.codex, ...extra.codex],
+  codex: [PRIMARY.codex, ...(CODEX_LOG_ROOT ? [CODEX_LOG_ROOT] : []), ...extra.codex],
   gemini: [PRIMARY.gemini, ...extra.gemini],
   agy: [...AGY_LOCAL_ROOTS, ...extra.agy],
   cursor: [PRIMARY.cursor, ...extra.cursor],

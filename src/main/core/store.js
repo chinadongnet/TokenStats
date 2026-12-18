@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { EventEmitter } from 'node:events'
 import { claude } from './parsers/claude.js'
 import { codex, exportCodexLimitsState, importCodexLimitsState } from './parsers/codex.js'
+import { zstdToString } from './zstdText.js'
 import { geminiJsonl, geminiJson } from './parsers/gemini.js'
 import { antigravity } from './parsers/antigravity.js'
 import { cursor } from './parsers/cursor.js'
@@ -727,6 +728,25 @@ export class Store extends EventEmitter {
         } else {
           entry.records = nextRecords
         }
+      } else if (file.endsWith('.jsonl.zst')) {
+        // A zstd frame is not an append-only byte tail. Re-decode the whole
+        // file whenever its size or mtime moves, and rebuild cumulative
+        // deltas from a fresh state so a rewrite is not added twice.
+        const text = zstdToString(await fsp.readFile(file))
+        const state = {}
+        const nextRecords = []
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue
+          const rec = parser.parseLine(line, state, file)
+          if (rec) nextRecords.push(rec)
+        }
+        entry.state = state
+        entry.tail = null
+        if (recordsEqual(prevRecords, nextRecords)) recordsChanged = false
+        else entry.records = nextRecords
+        const limitsChanged = parser === codex && exportCodexLimitsState() !== beforeCodexLimits
+        recordsChanged = recordsChanged || limitsChanged
+        nextSize = stat.size
       } else {
         // jsonl: if the file shrank/rotated, restart from scratch
         let start = entry.size
@@ -1532,7 +1552,9 @@ export class Store extends EventEmitter {
 // Collapse records that share a `dedupKey` to a single occurrence. Parsers set
 // the key on formats that write the same usage row to disk more than once
 // (Claude per-content-block lines + resume copies, Gemini re-appended logs).
-// Keyless records (Codex deltas, Antigravity turns) are always kept.
+// Keyless records (Antigravity turns) are always kept. Codex turns carry a
+// dedupKey so a .jsonl and its .jsonl.zst, or a rollout turn repeated in a
+// desktop ephemeral log, are counted once.
 function dedupe(records) {
   const seen = new Set()
   const out = []
