@@ -8,12 +8,13 @@ import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFo
 // can appear alongside these 5 without any code change per provider.
 const FIXED_CLI = {
   claude: { label: 'Claude Code', color: '#d97757' },
-  codex: { label: 'Codex', color: '#10a37f' },
+  chatgpt: { label: 'ChatGPT', color: '#10a37f' },
+  codex: { label: 'Codex', color: '#0f8f6f' },
   gemini: { label: 'Gemini', color: '#4285f4' },
   agy: { label: 'Antigravity', color: '#a142f4' },
   cursor: { label: 'Cursor', color: '#6366f1' },
 }
-const FIXED_ORDER = ['claude', 'codex', 'gemini', 'agy', 'cursor']
+const FIXED_ORDER = ['claude', 'chatgpt', 'codex', 'gemini', 'agy', 'cursor']
 // Cheap insurance for the rare case a snapshot references a provider that was
 // just deleted (stale-by-one-tick), so a lookup never renders `undefined`.
 const FALLBACK_META = (id) => ({ label: id.startsWith('litellm:') ? '(deleted provider)' : id, color: '#5b6172' })
@@ -286,8 +287,8 @@ function ModelBar({ models, color }) {
               <div className="mitem-top">
                 <i style={{ background: cols[i] }} />
                 <span className="mitem-name">{shortModel(m.model)}</span>
-                <b className="mitem-tok">{compact(m.total)}</b>
-                <span className="mitem-cost">${usd(m.cost)}</span>
+                <b className="mitem-tok">{m.percent != null ? `${Math.round(m.percent)}%` : compact(m.total)}</b>
+                <span className="mitem-cost">{m.percent != null ? '' : `$${usd(m.cost)}`}</span>
               </div>
               {(rate || avg) && (
                 <div className="mitem-sub">
@@ -533,7 +534,14 @@ export default function App() {
   // Cards only for CLIs with usage in this scope (a subscription with zero usage
   // in the range is hidden). Live-quota plans sort first, then by total.
   const hasLive = (c) => (planByCli.get(c)?.windows || []).some((w) => w.source === 'live')
-  const cliOrder = ORDER.filter((c) => (per[c]?.total || 0) > 0).sort((a, b) => {
+  const chatgptModels = snap.chatgpt?.models || []
+  const cliOrder = ORDER.filter((c) => {
+    if ((per[c]?.total || 0) > 0) return true
+    // ChatGPT quota is an account percent, not a local token total. Keep the
+    // card visible when the live windows or model shares are present.
+    if (c === 'chatgpt' && (hasLive(c) || chatgptModels.length > 0 || snap.chatgpt?.currentModel)) return true
+    return false
+  }).sort((a, b) => {
     const d = (hasLive(b) ? 1 : 0) - (hasLive(a) ? 1 : 0)
     return d || (per[b]?.total || 0) - (per[a]?.total || 0)
   })
@@ -690,7 +698,9 @@ export default function App() {
             const meta = CLI[c] || FALLBACK_META(c)
             const plan = planByCli.get(c)
             const live = !!(plan && plan.windows.some((w) => w.source === 'live'))
-            const ms = modelsByCli.get(c) || []
+            const ms = c === 'chatgpt'
+              ? chatgptModels.map((m) => ({ cli: 'chatgpt', model: m.model, total: m.percent, cost: 0, percent: m.percent }))
+              : (modelsByCli.get(c) || [])
             return (
               <div
                 className="pcard"
@@ -745,6 +755,12 @@ export default function App() {
                   )
                 })()}
                 {live && <QuotaBig plan={plan} now={now} color={meta.color} />}
+                {c === 'chatgpt' && snap.chatgpt?.currentModel && (
+                  <div className="muted small" title={snap.chatgpt.modelRange || ''}>
+                    {snap.chatgpt.currentModel}
+                    {snap.chatgpt.modelRange ? ` · ${snap.chatgpt.modelRange}` : ''}
+                  </div>
+                )}
                 {ms.length > 0 && <ModelBar models={ms} color={meta.color} />}
               </div>
             )

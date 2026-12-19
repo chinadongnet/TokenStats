@@ -9,12 +9,13 @@ import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFo
 // them can appear alongside these 5 without any code change per provider.
 const FIXED_CLI = {
   claude: { label: 'Claude Code', color: '#d97757' },
-  codex: { label: 'Codex', color: '#10a37f' },
+  chatgpt: { label: 'ChatGPT', color: '#10a37f' },
+  codex: { label: 'Codex', color: '#0f8f6f' },
   gemini: { label: 'Gemini', color: '#4285f4' },
   agy: { label: 'Antigravity', color: '#a142f4' },
   cursor: { label: 'Cursor', color: '#6366f1' },
 }
-const FIXED_ORDER = ['claude', 'codex', 'gemini', 'agy', 'cursor']
+const FIXED_ORDER = ['claude', 'chatgpt', 'codex', 'gemini', 'agy', 'cursor']
 // The hourly SQLite table can carry a `cli` for a provider deleted since it
 // was ingested — never let a lookup render `undefined`.
 const FALLBACK_META = (id) => ({ label: id?.startsWith?.('litellm:') ? t('common.deletedProvider') : id, color: '#5b6172' })
@@ -217,7 +218,7 @@ export default function Report() {
 
   // ---- shape data for charts (filtered by active brands) ----
   const hourData = useMemo(() => {
-    const arr = Array.from({ length: 24 }, (_, h) => ({ label: h, segs: { claude: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 }))
+    const arr = Array.from({ length: 24 }, (_, h) => ({ label: h, segs: { claude: 0, chatgpt: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 }))
     for (const r of hourly) {
       if (!brands.has(r.cli)) continue
       const h = new Date(r.hour).getHours()
@@ -229,7 +230,7 @@ export default function Report() {
 
   const dayData = useMemo(() => {
     const map = new Map()
-    for (let t = fromMs; t < toMs; t += DAY) map.set(floorDay(t), { label: floorDay(t), segs: { claude: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 })
+    for (let t = fromMs; t < toMs; t += DAY) map.set(floorDay(t), { label: floorDay(t), segs: { claude: 0, chatgpt: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 })
     for (const r of daily) {
       if (!brands.has(r.cli)) continue
       const k = floorDay(r.day)

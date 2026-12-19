@@ -7,6 +7,7 @@ import { UsageDb, floorDayLocal, ARCHIVED_LOCAL_CLIS } from './core/db.js'
 import { CLI_META, CONFIG_DIR, ensureConfigFile, CONFIG_FILE, loadLanguage, saveLanguage } from './core/paths.js'
 import { createLitellmPoller, listModels } from './core/parsers/litellm.js'
 import { codexResetWindows } from './core/parsers/codex.js'
+import { chatgptResetWindows, chatgptSnapshot, refreshChatgptUsage } from './core/chatgptUsage.js'
 import { cursor, cursorResetWindows, configureCursorArchive } from './core/parsers/cursor.js'
 import { claudeResetWindows, primeClaudeLimits } from './core/claudeLimits.js'
 import { primeAgyLimits } from './core/agyLimits.js'
@@ -192,6 +193,7 @@ async function init() {
     })
   }
   store.on('update', (snap) => {
+    snap.chatgpt = chatgptSnapshot()
     lastSnapshot = snap
     if (!scheduleIngest()) {
       sendPopupSnapshot(snap)
@@ -202,6 +204,9 @@ async function init() {
   watchAgyMirror() // pick up quota-only refreshes (agy rewrites the mirror without any new usage)
   refreshLitellmPollers() // populate store.pollers before the initial scan/poll
   await store.start()
+  await refreshChatgptUsage({ force: true }).catch((err) => {
+    console.warn('ChatGPT usage refresh failed:', err?.message || err)
+  })
   ingestNow({ persist: true }) // first full ingest after the initial local scan
   broadcastDeviceView()
   const migratedAgy = [
@@ -572,7 +577,7 @@ function refreshAgyLimits(force = false) {
 // Live per-CLI quota windows, shared by the popup's subs:resets handler and
 // the cloud-sync status snapshot so both always show identical numbers.
 function buildLiveByCli() {
-  return { codex: codexResetWindows(), claude: claudeResetWindows(), cursor: cursorResetWindows(), agy: agyResetWindows() }
+  return { chatgpt: chatgptResetWindows(), codex: codexResetWindows(), claude: claudeResetWindows(), cursor: cursorResetWindows(), agy: agyResetWindows() }
 }
 
 // One in-flight cloud sync at a time. A call while one runs does NOT just
@@ -675,6 +680,9 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
     try {
       const claudeTask = refreshClaudeLimits(true)
       const agyTask = refreshAgyLimits(true)
+      const chatgptTask = refreshChatgptUsage({ force: !!force }).catch((err) => {
+        console.warn('ChatGPT usage refresh failed:', err?.message || err)
+      })
       if (store) {
         const [netChanged, pollChanged] = await Promise.all([
           store.refreshNetworkParsers({ force: true }).catch((err) => {
@@ -697,7 +705,7 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
       // Give live quota CLIs a short window to settle before pushing status to
       // cloud sync, without stalling sync if an external CLI is slow or absent.
       await Promise.race([
-        Promise.allSettled([claudeTask, agyTask]),
+        Promise.allSettled([claudeTask, agyTask, chatgptTask]),
         new Promise((r) => setTimeout(r, 6000)),
       ])
       ingestNow()
@@ -828,6 +836,7 @@ function watchAgyMirror() {
 function currentBaseSnapshot() {
   if (store) {
     lastSnapshot = store.snapshot()
+    lastSnapshot.chatgpt = chatgptSnapshot()
     return lastSnapshot
   }
   return lastSnapshot
@@ -861,6 +870,7 @@ function buildEffectiveSnapshot(baseSnap) {
     ...cloudSnap,
     providers: [...provMap.values()],
     live: baseSnap.live,
+    chatgpt: baseSnap.chatgpt,
   }
 }
 

@@ -210,7 +210,8 @@ export const CLI_ROOTS = {
 // alongside these 5 without any code change per provider.
 export const CLI_META = {
   claude: { label: 'Claude Code', color: '#d97757', root: PRIMARY.claude },
-  codex: { label: 'Codex', color: '#10a37f', root: PRIMARY.codex },
+  chatgpt: { label: 'ChatGPT', color: '#10a37f', root: path.join(home, 'Library', 'Caches', 'Codex') },
+  codex: { label: 'Codex', color: '#0f8f6f', root: PRIMARY.codex },
   gemini: { label: 'Gemini', color: '#4285f4', root: PRIMARY.gemini },
   agy: { label: 'Antigravity', color: '#a142f4', root: PRIMARY.agy },
   cursor: { label: 'Cursor', color: '#6366f1', root: PRIMARY.cursor },
