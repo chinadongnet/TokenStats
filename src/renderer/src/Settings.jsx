@@ -9,6 +9,7 @@ const DEFAULT_SYNC_MINUTES = 60
 // The 5 fixed built-in CLIs a subscription can bind to (mirrors Report.jsx's FIXED_CLI).
 const FIXED_SOURCES = [
   { id: 'claude', label: 'Claude Code' },
+  { id: 'chatgpt', label: 'ChatGPT' },
   { id: 'codex', label: 'Codex' },
   { id: 'gemini', label: 'Gemini' },
   { id: 'agy', label: 'Antigravity' },
@@ -19,7 +20,7 @@ const FIXED_SOURCES = [
 // (picked by the user, with a key-alias + model filter) so it has no preset clis.
 const SUB_PRESETS = [
   { key: 'claude', name: 'Claude', clis: ['claude'] },
-  { key: 'chatgpt', name: 'ChatGPT', clis: ['codex'] },
+  { key: 'chatgpt', name: 'ChatGPT', clis: ['chatgpt'] },
   { key: 'google', name: 'Google AI', clis: ['gemini', 'agy'] },
   { key: 'cursor', name: 'Cursor', clis: ['cursor'] },
   { key: 'mimo', name: 'Mimo Token Plan', clis: [] },
