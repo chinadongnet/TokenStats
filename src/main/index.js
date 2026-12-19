@@ -680,9 +680,13 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
     try {
       const claudeTask = refreshClaudeLimits(true)
       const agyTask = refreshAgyLimits(true)
-      const chatgptTask = refreshChatgptUsage({ force: !!force }).catch((err) => {
-        console.warn('ChatGPT usage refresh failed:', err?.message || err)
-      })
+      const chatgptTask = refreshChatgptUsage({ force: !!force })
+        .catch((err) => {
+          console.warn('ChatGPT usage refresh failed:', err?.message || err)
+        })
+        .then(() => {
+          sendPopupSnapshot()
+        })
       if (store) {
         const [netChanged, pollChanged] = await Promise.all([
           store.refreshNetworkParsers({ force: true }).catch((err) => {

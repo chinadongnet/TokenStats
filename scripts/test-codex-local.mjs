@@ -65,9 +65,10 @@ await fsp.writeFile(
   `${ts1} info ephemeral_generation_token_usage model=gpt-test totalTokens=999999 inputTokens=1 outputTokens=1\n`
 )
 
-const ephUnique = `${ts1.replace('01:00', '03:00')} info [ephemeral-generation] ephemeral_generation_token_usage cachedInputTokens=40 event=ephemeral_generation_token_usage feature=ambient_suggestions inputTokens=70 model=gpt-6-luna outputTokens=10 reasoningOutputTokens=2 totalTokens=80`
-const ephSameTurn = `${ts2} info [ephemeral-generation] ephemeral_generation_token_usage cachedInputTokens=20 event=ephemeral_generation_token_usage feature=ambient_suggestions inputTokens=120 model=gpt-test outputTokens=30 reasoningOutputTokens=5 totalTokens=150`
-const logBody = ['ignore this line', ephUnique, ephSameTurn, 'user text without usage'].join('\n') + '\n'
+const ephUnique = `${ts1.replace('01:00', '03:00')} info [ephemeral-generation] ephemeral_generation_token_usage cachedInputTokens=40 event=ephemeral_generation_token_usage feature=desktop_turn inputTokens=70 model=gpt-6-luna outputTokens=10 reasoningOutputTokens=2 totalTokens=80`
+const ephSameTurn = `${ts2} info [ephemeral-generation] ephemeral_generation_token_usage cachedInputTokens=20 event=ephemeral_generation_token_usage feature=desktop_turn inputTokens=120 model=gpt-test outputTokens=30 reasoningOutputTokens=5 totalTokens=150`
+const ephAmbient = `${ts1.replace('01:00', '04:00')} info [ephemeral-generation] ephemeral_generation_token_usage cachedInputTokens=43500 event=ephemeral_generation_token_usage feature=ambient_suggestions inputTokens=61592 model=gpt-6-luna outputTokens=194 reasoningOutputTokens=0 totalTokens=61786`
+const logBody = ['ignore this line', ephUnique, ephSameTurn, ephAmbient, 'user text without usage'].join('\n') + '\n'
 await fsp.writeFile(path.join(logs, 'codex-desktop-a.log'), logBody)
 await fsp.writeFile(path.join(logs, 'codex-desktop-b.log'), `${ephUnique}\n`)
 

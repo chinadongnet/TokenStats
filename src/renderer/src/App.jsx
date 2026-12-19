@@ -279,9 +279,11 @@ function ModelBar({ models, color }) {
       </div>
       <div className="mlist">
         {models.map((m, i) => {
-          const rate = formatModelRate(m, t)
-          const avg = formatModelAvg(m, t)
-          const tip = formatModelTooltip(m, t, compact, usd)
+          const rate = m.percent != null ? null : formatModelRate(m, t)
+          const avg = m.percent != null ? null : formatModelAvg(m, t)
+          const tip = m.percent != null
+            ? `${m.model} · ${Math.round(m.percent)}%`
+            : formatModelTooltip(m, t, compact, usd)
           return (
             <div className="mitem" key={m.cli + m.model} title={tip}>
               <div className="mitem-top">
@@ -547,6 +549,9 @@ export default function App() {
   })
   const totalTok = ORDER.reduce((a, c) => a + (per[c]?.total || 0), 0)
   const totalCost = ORDER.reduce((a, c) => a + (per[c]?.cost || 0), 0)
+  const chatgptPlan = planByCli.get('chatgpt')
+  const chatgptQuotaWindow = (chatgptPlan?.windows || []).find((w) => w.source === 'live') || chatgptPlan?.windows?.[0]
+  const chatgptQuotaOnly = totalTok === 0 && !!chatgptQuotaWindow
 
   return (
     <div className="app">
@@ -665,8 +670,17 @@ export default function App() {
           </div>
         )}
         <div className="sum">
-          <b>{compact(totalTok)}</b>
-          <span className="u">{t('common.tokens')}</span>
+          {chatgptQuotaOnly ? (
+            <>
+              <b>{Math.round(chatgptQuotaWindow.remainingPercent)}%</b>
+              <span className="u">{t('app.quotaLeftShort')}</span>
+            </>
+          ) : (
+            <>
+              <b>{compact(totalTok)}</b>
+              <span className="u">{t('common.tokens')}</span>
+            </>
+          )}
           {/* The subscription side of the same scope: what all active plans cost
               over the selected span (monthly fee ÷ 4 for a week, ÷ 28 for a day),
               and what this scope's usage is worth against it. */}
@@ -721,8 +735,17 @@ export default function App() {
                     </span>
                   )}
                   <span className="ptot">
-                    <b>{compact(d.total)}</b>
-                    <span className="pc">${usd(d.cost)}</span>
+                    {c === 'chatgpt' && !(d.total > 0) ? (
+                      <>
+                        <b>{chatgptQuotaWindow ? `${Math.round(chatgptQuotaWindow.remainingPercent)}%` : '—'}</b>
+                        <span className="pc">{t('app.quota')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <b>{compact(d.total)}</b>
+                        <span className="pc">${usd(d.cost)}</span>
+                      </>
+                    )}
                   </span>
                 </div>
                 {/* This CLI's usage in the selected scope against the covering

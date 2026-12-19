@@ -33,7 +33,9 @@ const COLD_FULL_SIG_WINDOW_MS = 24 * 3600 * 1000
 const LARGE_WATCH_BYTES = 4 * 1024 * 1024
 const LARGE_WATCH_COOLDOWN_MS = 5000
 const SCAN_CONCURRENCY = 8
-const PARSE_CACHE_VERSION = 1
+// Bump when a parser starts ignoring records that older caches still hold
+// (Codex ambient suggestion lines).
+const PARSE_CACHE_VERSION = 2
 
 // In-memory index of every parsed file:
 //   path -> { parser, size, mtimeMs, state, records[] }

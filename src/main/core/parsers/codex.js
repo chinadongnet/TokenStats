@@ -4,9 +4,10 @@ import { CLI_ROOTS } from '../paths.js'
 // Codex CLI writes append-only JSONL "rollout" files at:
 //   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl
 // Newer builds compress those rollouts to rollout-*.jsonl.zst and leave no
-// plain .jsonl behind. Codex desktop on macOS also records ambient
-// generations only in ~/Library/Logs/com.openai.codex as
+// plain .jsonl behind. Codex desktop on macOS also records some generations
+// only in ~/Library/Logs/com.openai.codex as
 // `ephemeral_generation_token_usage` lines, with no rollout file at all.
+// Ambient suggestion features are ignored: they are not Codex conversations.
 // Token usage arrives as `event_msg` records of type `token_count`. The
 // payload carries a cumulative `total_token_usage` and a per-turn
 // `last_token_usage`.
@@ -115,6 +116,8 @@ function parseEphemeralLine(line) {
   if (total === 0 && inputTokens === 0 && output === 0) return null
   const model = wordField(line, 'model') || 'codex'
   const feature = wordField(line, 'feature') || 'ephemeral'
+  // Ambient suggestions spend tokens, but they are not a Codex coding turn.
+  if (feature === 'ambient_suggestions' || feature.startsWith('ambient_')) return null
   return {
     cli: 'codex',
     ts,

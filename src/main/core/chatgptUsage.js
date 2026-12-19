@@ -6,9 +6,9 @@ import zlib from 'node:zlib'
 
 // ChatGPT desktop (ChatGPT.app, bundle com.openai.codex) keeps Work/Codex
 // quota and per-model usage on the ChatGPT account, not in ~/.codex/sessions.
-// The Codex CLI card still reads local rollout/ephemeral token logs. Those
-// two streams diverge: a ChatGPT thread can run gpt-6.3-astra-wm while the
-// only local token line is an ambient gpt-6-luna suggestion.
+// The Codex card reads local rollout token logs and non-ambient desktop
+// generations. ChatGPT usage endpoints expose quota percents and model
+// shares, not token integers, so this module never invents token counts.
 //
 // This module reads what the logged-in app already cached under
 // ~/Library/Caches/Codex, and refreshes the same account endpoints the app
@@ -42,6 +42,7 @@ function emptyState() {
     currentModel: null,
     modelRange: null,
     creditsBalance: null,
+    tokenCountsAvailable: false,
   }
 }
 
@@ -64,6 +65,7 @@ export function chatgptSnapshot() {
     modelRange: state.modelRange,
     models: state.models || [],
     creditsBalance: state.creditsBalance,
+    tokenCountsAvailable: false,
   }
 }
 
