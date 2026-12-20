@@ -68,7 +68,11 @@ async function withFetchTimeout(url, { headers = {}, timeoutMs = REQUEST_TIMEOUT
       timedOut = true
       const err = new Error('request timed out')
       ctrl.abort(err)
-      try { response?.body?.cancel?.() } catch {}
+      if (response?.body && !response.body.locked && typeof response.body.cancel === 'function') {
+        try {
+          Promise.resolve(response.body.cancel()).catch(() => {})
+        } catch {}
+      }
       reject(err)
     }, timeoutMs)
   })

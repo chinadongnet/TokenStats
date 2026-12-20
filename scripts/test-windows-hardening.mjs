@@ -160,36 +160,40 @@ try {
   assert.equal(checkRes.error, 'request timed out', 'stalled checkForUpdate body must time out')
   assert.equal(checkSignalAborted, true, 'abort signal must fire during stalled checkForUpdate body')
 
+  // Exercise a real native ReadableStream (which becomes locked once
+  // downloadUpdate acquires its reader) and assert no unhandledRejection fires
+  // on timeout.
+  let unhandledErr = null
+  const onUnhandled = (reason) => { unhandledErr = reason }
+  process.on('unhandledRejection', onUnhandled)
   let dlSignalAborted = false
-  globalThis.fetch = async (_url, init) => ({
-    status: 200,
-    headers: new Headers({ 'content-length': '1024' }),
-    body: {
-      cancel: async () => {},
-      getReader: () => ({
-        cancel: async () => {},
-        read: () =>
-          new Promise((_, reject) => {
-            init?.signal?.addEventListener('abort', () => {
-              dlSignalAborted = true
-              const err = new Error('aborted')
-              err.name = 'AbortError'
-              reject(err)
-            })
-          }),
+  try {
+    globalThis.fetch = async (_url, init) => ({
+      status: 200,
+      headers: new Headers({ 'content-length': '1024' }),
+      body: new ReadableStream({
+        start() {
+          init?.signal?.addEventListener('abort', () => {
+            dlSignalAborted = true
+          })
+        },
       }),
-    },
-  })
-  await assert.rejects(
-    downloadUpdate(
-      { name: 'TokenStats-Setup-stalled.exe', url: 'https://example.invalid/stalled.exe', size: 1024 },
-      null,
-      { timeoutMs: 80 }
-    ),
-    /request timed out/,
-    'stalled downloadUpdate stream must time out'
-  )
-  assert.equal(dlSignalAborted, true, 'abort signal must fire during stalled downloadUpdate body')
+    })
+    await assert.rejects(
+      downloadUpdate(
+        { name: 'TokenStats-Setup-stalled.exe', url: 'https://example.invalid/stalled.exe', size: 1024 },
+        null,
+        { timeoutMs: 80 }
+      ),
+      /request timed out/,
+      'stalled downloadUpdate stream must time out'
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(dlSignalAborted, true, 'abort signal must fire during stalled downloadUpdate body')
+    assert.equal(unhandledErr, null, `locked ReadableStream timeout caused unhandledRejection: ${unhandledErr}`)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
 } finally {
   globalThis.fetch = origUpdaterFetch
 }
