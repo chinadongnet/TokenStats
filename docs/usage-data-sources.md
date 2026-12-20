@@ -12,7 +12,10 @@ Code lives in `src/main/core/parsers/*.js`; the store/watch/poll plumbing is in
 
 ## Live collection and cloud sync
 
-Local sources have filesystem watchers plus an independent 5-second sweep.
+Local sources have filesystem watchers (native recursive `fs.watch` where
+supported, with `chokidar` fallback) plus an independent 8-second sweep
+(hot files on routine sweeps, full stat every ~64 seconds, header signature
+check every ~10 minutes).
 JSONL tails retain incomplete lines and UTF-8 bytes until the newline arrives;
 per-file ingestion is serialized. AGY checks SQLite header counters and WAL
 sidecars, overlays only checksum-valid committed frames, and retries changing
@@ -26,8 +29,9 @@ New usage triggers cloud sync after the DB ingest (at most a 4-second ingest
 delay), with a 1-second debounce and a 5-second minimum request interval. The
 configured minute interval applies to idle refreshes. The target is under 30
 seconds after the CLI commits a usage event, assuming a healthy network; tokens
-the upstream CLI has not written yet cannot be observed. Network sources run
-separately so a slow Cursor export cannot stall Codex or AGY.
+the upstream CLI has not written yet cannot be observed. Network sources (Cursor, LiteLLM, ChatGPT, live CLI quotas, and cloud sync)
+are refreshed on app startup, when opening an app window (30-second cooldown),
+once per hour, and on manual refresh — never on background local file writes.
 
 Popup model totals are grouped by both source and model ID in every scope.
 For example, Cursor and AGY can both use `claude-opus-5-5-medium`; each source
@@ -112,21 +116,22 @@ Returns CSV, one row per request. Columns consumed:
 
 ### Caching and throttle
 Results are cached and archived per account. Overlapping calls share one request.
-Successful fetches have a 20-second minimum interval; HTTP 403/429 backs off for
-15 minutes, other failures for 20 seconds. Recent exports time out after 20
-seconds, initial full-history exports after 60 seconds, and quota requests after
-10 seconds. Errors retain history and log a diagnostic without credentials.
+Successful fetches have a 1-hour minimum interval (bypassed on startup, window
+open, and manual refresh); HTTP 403/429 backs off for 15 minutes, other failures
+for 5 minutes. Recent exports time out after 25 seconds, multi-day/initial
+exports after 15 seconds (falling back to bounded 3-day chunks), and quota
+requests after 10 seconds. Errors retain history and log a diagnostic without
+credentials. The archive JSON stored in `cursor_usage_archive.records_json` is
+gzip-compressed (`gz1:` prefix).
 
 ### When a refresh actually happens
 The Cursor parser is a file-backed parser (`kind: 'path'`, matches
 `state.vscdb`) but its data is network-backed, so it is also marked `network: true`
 and re-run on a timer. It refreshes on:
 
-1. **App startup** — an independent background network refresh.
-2. A **10-second timer** — `store.refreshNetworkParsers()`, which force-reingests
-   `network: true` parsers by clearing the cached mtime/size so `ingestFile` doesn't
-   short-circuit. The parser's own throttle/backoff bounds actual HTTP calls.
-3. The tray's **"Refresh now"** menu item.
+1. **App startup** and **window open** (30-second cooldown).
+2. **Once per hour** via the main-process cloud refresh coordinator (`store.refreshNetworkParsers()`).
+3. The tray's **"Refresh now"** menu item or the popup refresh button.
 
 > History note: before the 5-minute timer existed, Cursor usage refreshed **only**
 > when `state.vscdb` changed on disk or at app startup. Once the IDE went idle that
@@ -159,7 +164,7 @@ Cookie: WorkosCursorSessionToken=<userId>::<jwt>
 
 `parseUsageSummary()` in `cursor.js` maps `totalPercentUsed` → used%, and
 `billingCycleEnd` → reset, into a `monthly` live window. It's fetched on the same
-15-min cadence as the CSV (piggybacked in `getCloudRecords`) and exposed via
+hourly cadence as the CSV (piggybacked in `getCloudRecords`) and exposed via
 `cursorResetWindows()`, so the **Cursor** plan's monthly Quota window shows live (e.g.
 "80% left, resets Aug 4") instead of the token estimate. This is a plain GET, so
 unlike the POST dashboard endpoints it needs no `Origin` header.
@@ -238,13 +243,14 @@ Current week (Fable): 12% used · resets Jul 22, 4pm (Asia/Singapore)
 ```
 
 `src/main/core/claudeLimits.js` shells out to that (finding the binary at
-`~/.local/bin/claude[.exe]` or on `PATH`), parses "session" → 5h and "week (all
-models)" → weekly into the standard window shape, and feeds `mergeLiveLimits()` under
-`liveByCli.claude`. So a plan bound to `claude` (e.g. "Claude Max 5X") shows its 5h +
-weekly windows **live**. Because each call spawns the CLI and hits the network, it's
-throttled to once / 15 min and the accessor returns cached data while a stale refresh
-runs in the background (the IPC handler stays synchronous). Per-model weekly lines
-(e.g. Fable) are skipped to avoid clutter.
+`~/.local/bin/claude[.exe]` or on `PATH`, including `.cmd`/`.bat` shims on Windows),
+parses "session" → 5h and "week (all models)" → weekly into the standard window
+shape, and feeds `mergeLiveLimits()` under `liveByCli.claude`. So a plan bound to
+`claude` (e.g. "Claude Max 5X") shows its 5h + weekly windows **live**. Because
+each call spawns the CLI and hits the network, it's throttled to once per hour
+(with a 120-second timeout) and the accessor returns cached data while a stale
+refresh runs in the background (the IPC handler stays synchronous). Per-model
+weekly lines (e.g. Fable) are skipped to avoid clutter.
 
 ### Gemini — CLI deprecated for individuals ❌
 `gemini --help` has no usage subcommand, and driving it now fails auth outright:
@@ -254,18 +260,21 @@ its successor is Antigravity (below).
 
 ### Antigravity (`agy`) — live built-in JSON quota
 
-On agy 1.3.5, `agy --print /usage --output-format json` executes the built-in
-usage command without requesting model generation (verified: zero token usage).
+On agy 1.6+, `agy usage --output-format json` executes the built-in usage
+command directly without requesting model generation (older 1.3.5–1.5.x builds
+fall back to `agy --print /usage --output-format json`).
 `command.data.groups[].buckets[]` provides Gemini weekly and 5-hour windows with
-`remaining_fraction` and `reset_time`. `core/agyLimits.js` refreshes every 20s
-while the Settings integration is enabled, coalesces concurrent queries, and
-bounds each child process to 15s. Results older than 60s or past their reset are
-not displayed as live.
+`remaining_fraction` and `reset_time`. `core/agyLimits.js` refreshes once per
+hour (plus startup/window-open/manual refresh) while the Settings integration
+is enabled, coalesces concurrent queries, and bounds each child process to
+90 seconds (cold starts without a shared `agy server` take ~30s on Windows).
+Results older than 2 hours or past their reset are not displayed as live.
 
-The existing opt-in statusLine mirror remains a fallback only when updated in
-the last 60s. Headless sessions don't render statusLine, so a mirror-only reader
-can show weeks-old quota. `agyQuota.js` preserves the reversible hook toggle
-and custom statusLine protection; it now returns both independent quota windows.
+The existing opt-in statusLine mirror remains a fallback only when the hook is
+enabled in agy's `settings.json` and updated within the last 2 hours. Headless
+sessions don't render statusLine, so a mirror-only reader can show weeks-old
+quota. `agyQuota.js` preserves the reversible hook toggle and custom statusLine
+protection; it now returns both independent quota windows.
 
 Per-generation usage comes from `ModelUsageStats` in SQLite protobuf blobs.
 AGY 1.3.5's embedded descriptor confirms field 2=input, 3=total output,
@@ -281,12 +290,27 @@ Older pruned-session aggregates cannot be reconstructed from missing files and
 remain archived; their AGY cost estimates are recalculated without double billing
 thinking tokens.
 
+## Windows-specific notes
+
+- **Networking**: Electron's main process wraps `globalThis.fetch` with `net.fetch`
+  so GitHub updates, Cursor/ChatGPT API calls, LiteLLM polling, and cloud sync
+  inherit Windows system proxies (WinINET/PAC) and OS root certificates.
+  Headless scripts continue using Node's `fetch`.
+- **Codex desktop logs**: Located under the MSIX package path
+  `%LOCALAPPDATA%\Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs\YYYY\MM\DD\codex-desktop-*.log`.
+- **ChatGPT desktop cache**: Windows Codex uses Chromium's Blockfile cache
+  (`data_0..3`, `f_*`), which is not parsed locally; ChatGPT quota and model
+  shares use the live backend API via `~/.codex/auth.json`.
+- **Cursor token decryption**: The DPAPI-unwrapped `os_crypt` AES key is cached
+  in memory and fetched via `powershell.exe -NoProfile -NonInteractive -Command -`
+  (no `-EncodedCommand`).
+
 ## Verdict
 
 **Codex**, **Claude**, **Cursor**, and **Antigravity** now drive live overlays on their
 plans' Quota windows — Codex from the `rate_limits` in its local logs (real-time, no
-network), Claude by shelling out to `claude -p /usage`, Cursor from `/api/usage-summary`
-(both throttled ~15 min), and Antigravity via its built-in `/usage` JSON command
-(`src/main/core/agyLimits.js`, refreshed every 20s while enabled). **Gemini** is deprecated and stays
+network), Claude by shelling out to `claude -p /usage` (hourly, 120s timeout), Cursor
+from `/api/usage-summary` (hourly), and Antigravity via `agy usage --output-format json`
+(`src/main/core/agyLimits.js`, hourly, 90s timeout). **Gemini** is deprecated and stays
 on the manual estimate (badged **manual**). Any future clean source plugs into
 `mergeLiveLimits()` as another `liveByCli` entry — the UI already handles it.
