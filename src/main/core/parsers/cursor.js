@@ -701,9 +701,12 @@ async function loadDefaultArchive(userId) {
 // cadence as the CSV fetch. Read by the `cursor:limits` path (via index.js) to
 // overlay the Cursor plan's Quota window.
 let latestWindows = []
+let latestWindowsObservedAt = 0
 export function cursorResetWindows() {
   const now = Date.now()
-  return latestWindows.filter((w) => w.resetsAt == null || w.resetsAt > now)
+  return latestWindows
+    .filter((w) => w.resetsAt == null || w.resetsAt > now)
+    .map((w) => (latestWindowsObservedAt > 0 ? { ...w, observedAt: latestWindowsObservedAt } : w))
 }
 
 function recordsEqual(a, b) {
@@ -842,9 +845,12 @@ async function getCloudRecords(token, fallbackToken = null) {
       entry.retryAt = Date.now() + ([403, 429].includes(err?.status) ? 15 * 60000 : ERROR_RETRY_MS)
       console.warn('Cursor usage refresh failed; retaining history:', err?.message || err)
     }
-    if (summary.status === 'fulfilled' && JSON.stringify(latestWindows) !== JSON.stringify(summary.value)) {
-      latestWindows = summary.value
-      cursor.revision++
+    if (summary.status === 'fulfilled') {
+      latestWindowsObservedAt = Date.now()
+      if (JSON.stringify(latestWindows) !== JSON.stringify(summary.value)) {
+        latestWindows = summary.value
+        cursor.revision++
+      }
     }
     return entry.records
   })().finally(() => { entry.inFlight = null })

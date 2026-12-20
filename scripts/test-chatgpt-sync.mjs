@@ -1,0 +1,313 @@
+// Regression tests for ChatGPT usage normalization, retry/state preservation,
+// OpenAI shared quota reconciliation, and cross-device cloud sync accuracy.
+import assert from 'node:assert/strict'
+import os from 'node:os'
+import path from 'node:path'
+import fsp from 'node:fs/promises'
+
+const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'tokenstats-chatgpt-sync-'))
+const authPath = path.join(tmp, 'auth.json')
+await fsp.writeFile(
+  authPath,
+  JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: { access_token: 'test-token-never-logged', account_id: 'acct-secret-12345' },
+  })
+)
+process.env.AIMON_CHATGPT_AUTH = authPath
+process.env.AIMON_CHATGPT_CACHE = path.join(tmp, 'no-cache')
+
+const {
+  parseBreakdownScopes,
+  refreshChatgptUsage,
+  chatgptSnapshot,
+  chatgptResetWindows,
+  hashChatgptAccount,
+} = await import('../src/main/core/chatgptUsage.js')
+const {
+  mergeFresherLiveWindows,
+  reconcileOpenAiQuotaWindows,
+  pickFresherChatgptSnapshot,
+} = await import('../src/main/core/subscriptions.js')
+const { buildStatusSnapshot } = await import('../src/main/core/cloudSync.js')
+const { UsageDb } = await import('../src/main/core/db.js')
+
+// 1. Peak-day scaling & multi-scope normalization + ambient subtraction
+const breakdown7d = {
+  units: 'percent',
+  group_by: 'day',
+  data: [
+    {
+      date: '2026-12-14',
+      models: [
+        { model: 'gpt-6.3-astra', speed: 'standard', credits: 29.4096 },
+        { model: 'gpt-5.6-terra', speed: 'standard', credits: 0.6054 },
+        { model: 'gpt-6-luna', speed: 'standard', credits: 0.0117 },
+      ],
+      attribution: [
+        { thread_source: 'ambient_suggestions', turn_trigger: 'ambient_suggestions', model: 'gpt-6-luna', value: 0.011 },
+        { thread_source: 'ambient_suggestion_safety', turn_trigger: 'ambient_suggestion_safety', model: 'gpt-6-luna', value: 0.0007 },
+      ],
+    },
+    {
+      date: '2026-12-18',
+      models: [
+        { model: 'gpt-5.6-terra', speed: 'standard', credits: 0.9671 },
+        { model: 'gpt-6-luna', speed: 'standard', credits: 0.0036 },
+      ],
+      attribution: [
+        { thread_source: 'ambient_suggestions', turn_trigger: 'ambient_suggestions', model: 'gpt-6-luna', value: 0.0036 },
+      ],
+    },
+    {
+      date: '2026-12-19',
+      models: [
+        { model: 'gpt-6.3-astra', speed: 'standard', credits: 98.9186 },
+        { model: 'gpt-5.6-terra', speed: 'standard', credits: 1.0752 },
+        { model: 'gpt-6-luna', speed: 'standard', credits: 0.0062 },
+      ],
+      attribution: [
+        { thread_source: 'ambient_suggestions', turn_trigger: 'ambient_suggestions', model: 'gpt-6-luna', value: 0.0028 },
+      ],
+    },
+    {
+      date: '2026-12-20',
+      models: [
+        { model: 'gpt-6.3-astra', speed: 'standard', credits: 0 },
+        { model: 'gpt-5.6-terra', speed: 'standard', credits: 0 },
+      ],
+    },
+  ],
+}
+
+// 30d response scales every day by 0.9008 relative to a heavier earlier peak day
+const scale = 0.9008
+const breakdown30d = {
+  units: 'percent',
+  group_by: 'day',
+  data: [
+    {
+      date: '2026-11-25',
+      models: [{ model: 'gpt-6.2-sol', speed: 'standard', credits: 100 }],
+    },
+    ...breakdown7d.data.map((row) => ({
+      ...row,
+      models: row.models.map((m) => ({ ...m, credits: m.credits * scale })),
+      attribution: (row.attribution || []).map((a) => ({ ...a, value: a.value * scale })),
+    })),
+  ],
+}
+
+const p7 = parseBreakdownScopes(breakdown7d, '2026-12-20')
+const p30 = parseBreakdownScopes(breakdown30d, '2026-12-20')
+
+// Day falls back to 2026-12-19 with isFallback = true and identical shares across 7d and 30d
+assert.equal(p7.scopes.day.isFallback, true)
+assert.equal(p7.scopes.day.range, '2026-12-19')
+assert.deepEqual(p7.scopes.day.models, p30.scopes.day.models)
+assert.equal(p7.scopes.day.models.length, 2, '0.003% ambient dust should be excluded')
+assert.equal(p7.scopes.day.models[0].model, 'gpt-6.3-astra')
+assert.equal(p7.scopes.day.models[0].percent, 98.9)
+assert.equal(p7.scopes.day.models[1].model, 'gpt-5.6-terra')
+assert.equal(p7.scopes.day.models[1].percent, 1.1)
+
+// Non-peak day (2026-12-18, sum=0.97) normalizes to 100% instead of showing 1%
+const nonPeakOnly = parseBreakdownScopes({ data: [breakdown7d.data[1], breakdown7d.data[3]] }, '2026-12-20')
+assert.equal(nonPeakOnly.scopes.day.range, '2026-12-18')
+assert.deepEqual(nonPeakOnly.scopes.day.models, [{ model: 'gpt-5.6-terra', percent: 100, speed: 'standard' }])
+
+// Week aggregates 12-14..12-19 and differs from single day and month
+assert.equal(p30.scopes.week.range, '2026-12-14 – 2026-12-19')
+assert.equal(p30.scopes.week.models[0].model, 'gpt-6.3-astra')
+assert.equal(p30.scopes.week.models[1].model, 'gpt-5.6-terra')
+assert.ok(p30.scopes.week.models[1].percent > 1.5, 'week share should include 12-14..12-18 terra usage')
+assert.equal(p30.scopes.month.range, '2026-11-25 – 2026-12-19')
+assert.ok(p30.scopes.month.models.some((m) => m.model === 'gpt-6.2-sol'), 'month scope includes 11-25 model')
+
+// Today with real usage sets isFallback = false
+const todayActive = parseBreakdownScopes(
+  {
+    data: [
+      { date: '2026-12-19', models: [{ model: 'gpt-5.6-terra', credits: 100 }] },
+      { date: '2026-12-20', models: [{ model: 'gpt-6.3-astra', credits: 20 }] },
+    ],
+  },
+  '2026-12-20'
+)
+assert.equal(todayActive.scopes.day.isFallback, false)
+assert.equal(todayActive.scopes.day.range, '2026-12-20')
+assert.equal(todayActive.scopes.day.models[0].percent, 100)
+
+// 2. Shared OpenAI quota reconciliation (chatgpt vs codex)
+const now = Date.now()
+const reset5h = now + 3 * 3600 * 1000
+const resetWk = now + 5 * 86400 * 1000
+const staleCodex = [
+  { label: '5h', windowMinutes: 300, usedPercent: 12, remainingPercent: 88, resetsAt: reset5h, observedAt: now - 2 * 3600000 },
+  { label: 'weekly', windowMinutes: 10080, usedPercent: 18, remainingPercent: 82, resetsAt: resetWk, observedAt: now - 2 * 3600000 },
+]
+const liveChatgpt = [
+  { label: '5h', windowMinutes: 300, usedPercent: 52, remainingPercent: 48, resetsAt: reset5h, observedAt: now },
+  { label: 'weekly', windowMinutes: 10080, usedPercent: 24, remainingPercent: 76, resetsAt: resetWk, observedAt: now },
+]
+const rec1 = reconcileOpenAiQuotaWindows(liveChatgpt, staleCodex, { sharedAccount: true, now })
+assert.equal(rec1.codex[0].remainingPercent, 48, 'fresher wham/usage should update stale codex rollout')
+assert.equal(rec1.chatgpt[0].remainingPercent, 48)
+
+const newerCodex = [
+  { label: '5h', windowMinutes: 300, usedPercent: 60, remainingPercent: 40, resetsAt: reset5h, observedAt: now + 120000 },
+]
+const rec2 = reconcileOpenAiQuotaWindows(liveChatgpt, newerCodex, { sharedAccount: true, now })
+assert.equal(rec2.chatgpt[0].remainingPercent, 40, 'newer codex rollout should update older wham/usage cache')
+assert.equal(rec2.codex[0].remainingPercent, 40)
+
+// Non-shared API-key-only codex user must not fabricate chatgpt windows
+const rec3 = reconcileOpenAiQuotaWindows([], staleCodex, { sharedAccount: false, now })
+assert.equal(rec3.chatgpt.length, 0)
+assert.equal(rec3.codex.length, 2)
+
+// 3. Cross-device status sync: observedAt beats older device even in account view,
+//    and remote device views never leak another device's chatgpt snapshot.
+const db = await new UsageDb({ dbPath: path.join(tmp, 'test.sqlite') }).open()
+db.upsertSubscription({
+  id: 'sub-plus',
+  name: 'ChatGPT Plus',
+  monthlyUsd: 20,
+  startDate: '2026-10-23',
+  active: true,
+  bindings: [{ cli: 'codex' }],
+  resetPeriods: ['5h', 'weekly'],
+})
+const fakeStore = { dedupedRecords: () => [] }
+const statusWin = buildStatusSnapshot({
+  db,
+  store: fakeStore,
+  liveByCli: { chatgpt: liveChatgpt, codex: liveChatgpt },
+  chatgpt: {
+    ok: true,
+    source: 'live',
+    fetchedAt: now,
+    planType: 'plus',
+    accountHash: hashChatgptAccount('acct-secret-12345'),
+    currentModel: null,
+    modelRange: p30.modelRange,
+    models: p30.models,
+    scopes: p30.scopes,
+    tokenCountsAvailable: false,
+  },
+  appVersion: '0.2.58',
+})
+assert.ok(statusWin.chatgpt, 'status snapshot should include chatgpt')
+assert.equal(statusWin.chatgpt.planType, 'plus')
+assert.ok(!JSON.stringify(statusWin).includes('acct-secret-12345'), 'raw account id must never be synced')
+assert.equal(statusWin.resets.find((r) => r.id === 'live:chatgpt').windows[0].observedAt, now)
+
+// Simulate MacBook syncing slightly later with OLDER observedAt (stale macOS cache)
+const statusMacStale = {
+  generatedAt: now + 10000,
+  cliMeta: { chatgpt: { label: 'ChatGPT', color: '#10a37f' } },
+  resets: [
+    {
+      id: 'live:chatgpt',
+      planName: 'ChatGPT',
+      monthlyUsd: 0,
+      clis: ['chatgpt'],
+      windows: [
+        { label: '5小时', period: '5h', remainingPct: 100, endMs: reset5h + 60000, observedAt: now - 3600000 },
+        { label: '每周', period: 'weekly', remainingPct: 89, endMs: resetWk, observedAt: now - 3600000 },
+      ],
+    },
+  ],
+  plans: [],
+}
+db.saveCloudAccountSync({
+  currentKeyId: 'dev-win',
+  devices: [
+    { id: 'dev-win', name: 'CDH-3090', isCurrent: true, lastSyncAt: now },
+    { id: 'dev-mac', name: 'MacBook', isCurrent: false, lastSyncAt: now + 10000 },
+    { id: 'dev-mini', name: 'Mac mini', isCurrent: false, lastSyncAt: now - 60000 },
+  ],
+  snapshots: [
+    { keyId: 'dev-win', status: statusWin, updatedAt: now },
+    { keyId: 'dev-mac', status: statusMacStale, updatedAt: now + 10000 },
+    { keyId: 'dev-mini', status: { generatedAt: now - 60000, cliMeta: {}, resets: [], plans: [] }, updatedAt: now - 60000 },
+  ],
+  hours: [],
+})
+
+const accOverview = db.cloudOverview('account', now + 20000)
+const accCg = accOverview.cloudResets.find((r) => r.id === 'live:chatgpt')
+assert.equal(accCg.windows[0].remainingPercent, 48, 'fresher observedAt (Windows 48%) must beat MacBook stale cache (100%)')
+assert.equal(accCg.windows[1].remainingPercent, 76)
+assert.equal(accOverview.chatgpt?.planType, 'plus')
+assert.equal(accOverview.chatgpt?.scopes?.month?.range, '2026-11-25 – 2026-12-19')
+
+const miniOverview = db.cloudOverview('dev-mini', now + 20000)
+assert.equal(miniOverview.chatgpt, null, 'remote device without chatgpt status must not inherit another device')
+
+// 4. Retry on transient failure + preserve state on later error
+const origFetch = globalThis.fetch
+let usageCalls = 0
+let breakdownCalls = 0
+try {
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/wham/usage/daily-token-usage-breakdown')) {
+      breakdownCalls++
+      return { ok: true, status: 200, json: async () => breakdown30d }
+    }
+    if (u.includes('/wham/usage')) {
+      usageCalls++
+      if (usageCalls === 1) throw new Error('net::ERR_CONNECTION_CLOSED')
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          plan_type: 'plus',
+          rate_limit: {
+            primary_window: { used_percent: 52, limit_window_seconds: 18000, reset_at: Math.floor(reset5h / 1000) },
+            secondary_window: { used_percent: 24, limit_window_seconds: 604800, reset_at: Math.floor(resetWk / 1000) },
+          },
+          credits: { balance: '0' },
+        }),
+      }
+    }
+    throw new Error('unexpected url: ' + u)
+  }
+  await refreshChatgptUsage({ force: true })
+  assert.equal(usageCalls, 2, 'should retry cold-start ERR_CONNECTION_CLOSED once and succeed')
+  assert.equal(breakdownCalls, 1)
+  assert.equal(chatgptSnapshot().ok, true)
+  assert.equal(chatgptResetWindows().length, 2)
+  assert.equal(chatgptResetWindows()[0].remainingPercent, 48)
+  assert.ok(chatgptResetWindows()[0].observedAt > 0)
+
+  // Later total network outage must preserve previous good state instead of wiping it
+  globalThis.fetch = async () => {
+    throw new Error('offline')
+  }
+  await refreshChatgptUsage({ force: true })
+  assert.equal(chatgptSnapshot().ok, true, 'transient outage must preserve previous good state')
+  assert.equal(chatgptResetWindows().length, 2)
+  assert.equal(chatgptSnapshot().scopes.month.models.length > 0, true)
+} finally {
+  globalThis.fetch = origFetch
+  await fsp.rm(tmp, { recursive: true, force: true })
+}
+
+// 5. pickFresherChatgptSnapshot prefers ok+models and newer fetchedAt
+const freshSnap = pickFresherChatgptSnapshot(
+  { ok: false, models: [], fetchedAt: 200 },
+  { ok: true, models: [{ model: 'gpt-6.3-astra', percent: 100 }], fetchedAt: 100 }
+)
+assert.equal(freshSnap.ok, true)
+
+// 6. mergeFresherLiveWindows prefers lower remaining% within 60s on same cycle
+const mergedTie = mergeFresherLiveWindows(
+  [{ period: '5h', periodMs: 18000000, end: reset5h, remainingPercent: 52, observedAt: now }],
+  [{ period: '5h', periodMs: 18000000, end: reset5h + 20000, remainingPercent: 48, observedAt: now - 10000 }],
+  { now }
+)
+assert.equal(mergedTie[0].remainingPercent, 48)
+
+console.log('chatgpt sync & accuracy checks: ok')

@@ -19,6 +19,7 @@
     "test:subscriptions": "node scripts/test-subscriptions.mjs",
     "test:db": "node scripts/test-db.mjs",
     "test:windows": "node scripts/test-windows-hardening.mjs",
+    "test:chatgpt-sync": "node scripts/test-chatgpt-sync.mjs",
     "icon": "node scripts/make-icon.mjs",
     "package": "electron-vite build && electron-builder --dir",
     "package:mac": "electron-vite build && electron-builder --mac --arm64 --dir",

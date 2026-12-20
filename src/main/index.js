@@ -7,11 +7,22 @@ import { UsageDb, floorDayLocal, ARCHIVED_LOCAL_CLIS } from './core/db.js'
 import { CLI_META, CONFIG_DIR, ensureConfigFile, CONFIG_FILE, loadLanguage, saveLanguage } from './core/paths.js'
 import { createLitellmPoller, listModels } from './core/parsers/litellm.js'
 import { codexResetWindows } from './core/parsers/codex.js'
-import { chatgptResetWindows, chatgptSnapshot, refreshChatgptUsage } from './core/chatgptUsage.js'
+import { chatgptResetWindows, chatgptSnapshot, chatgptUsageState, refreshChatgptUsage } from './core/chatgptUsage.js'
 import { cursor, cursorResetWindows, configureCursorArchive } from './core/parsers/cursor.js'
 import { claudeResetWindows, primeClaudeLimits } from './core/claudeLimits.js'
 import { primeAgyLimits } from './core/agyLimits.js'
-import { computeCycleDashboard, computeAllSubscriptionStats, computePlanBreakdown, computePlanTimeline, computeResetWindows, mergeLiveLimits, planRecordIndex } from './core/subscriptions.js'
+import {
+  computeCycleDashboard,
+  computeAllSubscriptionStats,
+  computePlanBreakdown,
+  computePlanTimeline,
+  computeResetWindows,
+  mergeLiveLimits,
+  mergeFresherLiveWindows,
+  reconcileOpenAiQuotaWindows,
+  pickFresherChatgptSnapshot,
+  planRecordIndex,
+} from './core/subscriptions.js'
 import { migrateLegacyLitellmConfig } from './core/migrateLitellm.js'
 import { isAutoLaunch, setAutoLaunch, ensureAutoLaunch, migrateLegacyRunKeys } from './autoLaunch.js'
 import { agyResetWindows, getAgyQuotaState, enableAgyQuota, disableAgyQuota, ensureAgyHook, AGY_MIRROR_PATH } from './agyQuota.js'
@@ -616,7 +627,18 @@ function refreshAgyLimits(force = false) {
 // Live per-CLI quota windows, shared by the popup's subs:resets handler and
 // the cloud-sync status snapshot so both always show identical numbers.
 function buildLiveByCli() {
-  return { chatgpt: chatgptResetWindows(), codex: codexResetWindows(), claude: claudeResetWindows(), cursor: cursorResetWindows(), agy: agyResetWindows() }
+  const cgState = chatgptUsageState()
+  const sharedOpenAi = cgState.source === 'live' || cgState.authMode === 'chatgpt'
+  const { chatgpt, codex } = reconcileOpenAiQuotaWindows(chatgptResetWindows(), codexResetWindows(), {
+    sharedAccount: sharedOpenAi,
+  })
+  return {
+    chatgpt,
+    codex,
+    claude: claudeResetWindows(),
+    cursor: cursorResetWindows(),
+    agy: agyResetWindows(),
+  }
 }
 
 // One in-flight cloud sync at a time. A call while one runs does NOT just
@@ -669,6 +691,7 @@ function runCloudSync(opts = {}) {
     db,
     store,
     liveByCli: buildLiveByCli(),
+    chatgpt: chatgptSnapshot(),
     appVersion: __APP_VERSION__,
     fullOverride: !!opts.fullOverride,
     resolveSubscriptionsStrategy: opts.resolveSubscriptionsStrategy || null,
@@ -719,9 +742,25 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
     try {
       const claudeTask = refreshClaudeLimits(true)
       const agyTask = refreshAgyLimits(true)
-      const chatgptTask = refreshChatgptUsage({ force: !!force }).catch((err) => {
-        console.warn('ChatGPT usage refresh failed:', err?.message || err)
-      })
+      const prevChatgptFetchedAt = chatgptSnapshot().fetchedAt || 0
+      let syncedInitial = false
+      const chatgptTask = refreshChatgptUsage({ force: !!force })
+        .catch((err) => {
+          console.warn('ChatGPT usage refresh failed:', err?.message || err)
+        })
+        .then(() => {
+          sendPopupSnapshot()
+          // If the live ChatGPT fetch settled after the initial cloud sync
+          // timeout (e.g. cold-start retry), push one follow-up sync so cloud
+          // receives the freshly updated quota windows and model shares.
+          const curSnap = chatgptSnapshot()
+          if (syncedInitial && curSnap.ok && (curSnap.fetchedAt || 0) > prevChatgptFetchedAt) {
+            const cfg = db?.getCloudSync()
+            if (cfg?.enabled && cfg.apiKey && cfg.endpoint) {
+              runCloudSync().catch(() => {})
+            }
+          }
+        })
       if (store) {
         const [netChanged, pollChanged] = await Promise.all([
           store.refreshNetworkParsers({ force: true }).catch((err) => {
@@ -754,6 +793,7 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
           !respectIntervals ||
           Date.now() >= cloudSyncLastAttempt + Math.max(1, cfg.syncMinutes) * 60000 - 5000
         if (cfg.enabled && cfg.apiKey && cfg.endpoint && syncDue) {
+          syncedInitial = true
           await runCloudSync().catch(() => {})
         }
       }
@@ -905,12 +945,18 @@ function buildEffectiveSnapshot(baseSnap) {
   const provMap = new Map()
   for (const p of baseSnap.providers || []) provMap.set(p.id, p)
   for (const p of cloudSnap.providers || []) if (!provMap.has(p.id)) provMap.set(p.id, p)
+  const isCurrent = Boolean(viewState.currentKeyId && viewState.selectedDevice === viewState.currentKeyId)
+  const effChatgpt = isCurrent
+    ? baseSnap.chatgpt
+    : viewState.selectedDevice === 'account'
+      ? pickFresherChatgptSnapshot(baseSnap.chatgpt, cloudSnap.chatgpt)
+      : cloudSnap.chatgpt || null
   return {
     ...baseSnap,
     ...cloudSnap,
     providers: [...provMap.values()],
     live: baseSnap.live,
-    chatgpt: baseSnap.chatgpt,
+    chatgpt: effChatgpt,
   }
 }
 
@@ -996,23 +1042,30 @@ function mergeCloudResetsIntoEntries(baseEntries, cloudResets, { preferExistingL
     return pickBest(bySyntheticCli)
   }
 
+  const now = Date.now()
   const freshLive = (ws) =>
     (ws || []).filter((w) => {
       const end = w?.end ?? w?.endMs
-      return !(Number.isFinite(end) && end <= Date.now())
+      return !(Number.isFinite(end) && end <= now)
     })
   const out = baseEntries.map((e) => {
     const cr = findMatchingCloud(e)
     if (cr) usedCloud.add(cr)
-    if (preferExistingLive && freshLive(e.windows).some((w) => w.source === 'live')) {
-      return e
-    }
+    const localLive = freshLive(e.windows).filter((w) => w.source === 'live')
     const fresh = freshLive(cr?.windows)
+    if (preferExistingLive && localLive.length) {
+      if (!fresh.length) return e
+      const mergedLive = mergeFresherLiveWindows(localLive, fresh, { preferAOnTie: true, now })
+      const livePeriods = new Set(mergedLive.map((w) => w.period))
+      const keptEst = (e.windows || []).filter((w) => w.source !== 'live' && !livePeriods.has(w.period))
+      const windows = [...mergedLive, ...keptEst].sort((a, b) => (a.periodMs || 0) - (b.periodMs || 0))
+      return { ...e, windows, renewal: e.renewal || openRenewal(cr?.renewal, now) }
+    }
     if (cr && fresh.length) {
       // Local live data sets e.renewal from the API. When that is missing,
       // keep the other device's still-open renewal so the countdown and
       // cycle-value row stay with the remote quota windows.
-      return { ...e, windows: fresh, renewal: e.renewal || openRenewal(cr.renewal) }
+      return { ...e, windows: fresh, renewal: e.renewal || openRenewal(cr.renewal, now) }
     }
     return e
   })

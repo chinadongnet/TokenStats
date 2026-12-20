@@ -34,7 +34,9 @@ const COLD_FULL_SIG_WINDOW_MS = 24 * 3600 * 1000
 const LARGE_WATCH_BYTES = 4 * 1024 * 1024
 const LARGE_WATCH_COOLDOWN_MS = 5000
 const SCAN_CONCURRENCY = 8
-const PARSE_CACHE_VERSION = 1
+// Bump when a parser starts ignoring records that older caches still hold
+// (Codex ambient suggestion lines, including ignored turn keys in file state).
+const PARSE_CACHE_VERSION = 3
 
 // In-memory index of every parsed file:
 //   path -> { parser, size, mtimeMs, state, records[] }
@@ -1028,12 +1030,23 @@ export class Store extends EventEmitter {
       }
       const liveDedupKeys = new Set()
       const liveSessionKeys = new Set()
+      const ignoredTurnKeys = new Set()
       for (const r of out) {
         if (r.cli !== cli) continue
         if (r.dedupKey) liveDedupKeys.add(r.dedupKey)
         if (r.sessionId && r.sessionId !== 'archived') {
           liveSessionKeys.add(`session:${cli}:${r.sessionId}`)
         }
+      }
+      // Turns the current parser saw on disk and chose not to count (Codex
+      // ambient suggestions) must not come back from usage_root_hourly parts.
+      // Deleted-file history still restores: those source lines are gone, so
+      // their keys are absent from ignoredTurnKeys.
+      for (const entry of this.files.values()) {
+        if (entry.parser?.cli !== cli) continue
+        const keys = entry.state?.ignoredTurnKeys
+        if (!Array.isArray(keys)) continue
+        for (const k of keys) if (k) ignoredTurnKeys.add(k)
       }
       const seenPartKeys = new Set(liveDedupKeys)
       for (const r of rows) {
@@ -1052,6 +1065,7 @@ export class Store extends EventEmitter {
                 return true
               }
               if (seenPartKeys.has(key)) return false
+              if (ignoredTurnKeys.has(key)) return false
               seenPartKeys.add(key)
               return true
             })

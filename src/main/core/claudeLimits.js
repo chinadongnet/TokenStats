@@ -208,5 +208,7 @@ export function primeClaudeLimits({ force = false } = {}) {
 export function claudeResetWindows() {
   const now = Date.now()
   if (!cache.okAt || now - cache.okAt > STALE_MS) return []
-  return cache.windows.filter((w) => w.resetsAt == null || w.resetsAt > now)
+  return cache.windows
+    .filter((w) => w.resetsAt == null || w.resetsAt > now)
+    .map((w) => ({ ...w, observedAt: cache.okAt }))
 }

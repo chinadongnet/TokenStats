@@ -91,7 +91,7 @@ export function parseAgyQuota(json, observedAt = Date.now()) {
     const previous = windows.get(label)
     if (!previous || remainingPercent < previous.remainingPercent) windows.set(label, {
       label, windowMinutes: label === '5h' ? 300 : 10080,
-      usedPercent: 100 - remainingPercent, remainingPercent, resetsAt,
+      usedPercent: 100 - remainingPercent, remainingPercent, resetsAt, observedAt,
     })
   }
   return [...windows.values()].sort((a, b) => a.windowMinutes - b.windowMinutes)

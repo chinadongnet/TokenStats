@@ -4,7 +4,12 @@ import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { CONFIG_DIR } from './paths.js'
 import { costFor, pricingInfoFor } from './pricing.js'
-import { RESET_PERIODS, ANCHORED_PERIODS } from './subscriptions.js'
+import {
+  RESET_PERIODS,
+  ANCHORED_PERIODS,
+  mergeFresherLiveWindows,
+  pickFresherChatgptSnapshot,
+} from './subscriptions.js'
 import { decodeArchiveJson, encodeArchiveJson, isCompressedArchive } from './archiveCodec.js'
 import { writeFileAtomicSync } from './atomicWrite.js'
 
@@ -471,6 +476,33 @@ export class UsageDb {
     return this
   }
 
+  // Current-device cloud rows that sit inside a local CLI's hourly span but
+  // are missing from usage_hourly. Used so a later no-op ingest still repairs
+  // the current device view after a stale account sync or parser filter change.
+  _currentDeviceCloudStale() {
+    const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
+    if (!curDev?.id) return false
+    const localRows = this.rows('SELECT hour, cli, model FROM usage_hourly')
+    const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
+    const earliestLocalHour = new Map()
+    for (const r of localRows) {
+      if (!ARCHIVED_LOCAL_CLI_SET.has(r.cli)) continue
+      const prev = earliestLocalHour.get(r.cli)
+      if (prev === undefined || r.hour < prev) earliestLocalHour.set(r.cli, r.hour)
+    }
+    for (const er of this.rows(
+      'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+      [curDev.id]
+    )) {
+      if (!ARCHIVED_LOCAL_CLI_SET.has(er.cli)) continue
+      const earliest = earliestLocalHour.get(er.cli)
+      if (earliest !== undefined && er.hour >= earliest && !localKeySet.has(`${er.hour}|${er.cli}|${er.model}`)) {
+        return true
+      }
+    }
+    return false
+  }
+
   // Rebuild the hourly table from the full record set, then persist to disk
   // (or defer the disk write when { persist: false } is passed on the hot loop).
   ingest(records, { persist = true } = {}) {
@@ -481,7 +513,8 @@ export class UsageDb {
       this._lastIngestedRecords &&
       this._lastIngestedRecords.length === records.length &&
       this._lastIngestMutationSeq === this._mutationSeq &&
-      this._lastIngestTzKey === tzKey
+      this._lastIngestTzKey === tzKey &&
+      !this._currentDeviceCloudStale()
     ) {
       if (persist && this._dirty) this.flushPersist()
       return this._lastIngestBucketCount || 0
@@ -642,10 +675,31 @@ export class UsageDb {
       .map((rb) => `${rb.hour}|${rb.cli}|${rb.root}|${rb.model}|${rb.total}|${rb.turns}|${rb.parts.length}`)
       .join('\n')
     const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
+    let staleCurCloud = false
+    if (curDev?.id) {
+      const earliestLocalHour = new Map()
+      for (const b of buckets.values()) {
+        if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
+        const prev = earliestLocalHour.get(b.cli)
+        if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
+      }
+      for (const er of this.rows(
+        'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+        [curDev.id]
+      )) {
+        if (!ARCHIVED_LOCAL_CLI_SET.has(er.cli)) continue
+        const earliest = earliestLocalHour.get(er.cli)
+        if (earliest !== undefined && er.hour >= earliest && !buckets.has(`${er.hour}|${er.cli}|${er.model}`)) {
+          staleCurCloud = true
+          break
+        }
+      }
+    }
     if (
       !bucketsChanged &&
       !historicalChanged &&
       !cursorArchiveTouched &&
+      !staleCurCloud &&
       this._lastIngestMutationSeq === this._mutationSeq &&
       this._lastRootBucketsSig === rootBucketsSig &&
       this._lastIngestCurDevId === (curDev?.id || null)
@@ -688,13 +742,33 @@ export class UsageDb {
           'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
           [curDev.id]
         )
+        const earliestLocalHour = new Map()
+        for (const b of buckets.values()) {
+          if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
+          const prev = earliestLocalHour.get(b.cli)
+          if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
+        }
         const delStmt = this.db.prepare(
           'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
         )
         try {
           for (const er of existingCurRows) {
             const fullKey = `${er.hour}|${er.cli}|${er.model}`
-            if (er.cli.startsWith('litellm:') || prevLocalMap.has(fullKey) || buckets.has(fullKey)) {
+            const earliest = earliestLocalHour.get(er.cli)
+            // Current-device cloud rows inside the local CLI's live span must
+            // follow local hourly totals. Older cloud-only backfill stays.
+            const staleLocalCloud =
+              ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
+              earliest !== undefined &&
+              !buckets.has(fullKey) &&
+              er.hour >= earliest
+            if (
+              er.cli.startsWith('litellm:') ||
+              prevLocalMap.has(fullKey) ||
+              buckets.has(fullKey) ||
+              this._locallyRemovedKeys?.has(fullKey) ||
+              staleLocalCloud
+            ) {
               delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
             }
           }
@@ -1607,6 +1681,12 @@ export class UsageDb {
             'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM usage_hourly'
           )
           const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
+          const earliestLocalHour = new Map()
+          for (const r of localRows) {
+            if (!ARCHIVED_LOCAL_CLI_SET.has(r.cli)) continue
+            const prev = earliestLocalHour.get(r.cli)
+            if (prev === undefined || r.hour < prev) earliestLocalHour.set(r.cli, r.hour)
+          }
           const existingCurRows = this.rows(
             'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
             [curDev.id]
@@ -1628,9 +1708,16 @@ export class UsageDb {
             for (const er of existingCurRows) {
               const fullKey = `${er.hour}|${er.cli}|${er.model}`
               const isLite = er.cli.startsWith('litellm:')
+              const earliest = earliestLocalHour.get(er.cli)
+              const staleLocalCloud =
+                ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
+                earliest !== undefined &&
+                !localKeySet.has(fullKey) &&
+                er.hour >= earliest
               const shouldDrop =
                 localKeySet.has(fullKey) ||
                 this._locallyRemovedKeys?.has(fullKey) ||
+                staleLocalCloud ||
                 (isLite &&
                   (localRows.length > 0 ||
                     opts?.authoritativeLocal ||
@@ -2688,10 +2775,13 @@ export class UsageDb {
     const allScope = this.cloudTotalsSince(0, eff, owners)
 
     const devices = this.listCloudDevices()
+    const singleDev = eff === 'account' ? null : devices.find((d) => d.id === eff) || null
     const status =
       eff === 'account'
         ? mergeCloudStatus(devices.filter((d) => !d.revoked && d.status))
-        : devices.find((d) => d.id === eff)?.status || null
+        : singleDev?.status
+          ? { ...singleDev.status, updatedAt: singleDev.updatedAt || singleDev.lastSyncAt || singleDev.status.generatedAt || 0 }
+          : null
 
     const providerMap = new Map()
     for (const p of this.listLitellmProviders()) {
@@ -2712,11 +2802,13 @@ export class UsageDb {
       }
     }
 
+    const statusUpdatedAt = Number(status?.updatedAt || status?.generatedAt) || 0
     const normalizedResets = (status?.resets || []).map((r) => {
       const bindings =
         Array.isArray(r.bindings) && r.bindings.length
           ? r.bindings
           : (r.clis || []).map((cli) => ({ cli, models: null }))
+      const fallbackObs = Number(r._updatedAt) || statusUpdatedAt || 0
       return {
         ...r,
         name: r.planName || r.name || 'Plan',
@@ -2731,6 +2823,7 @@ export class UsageDb {
           const rem = w.remainingPercent ?? w.remainingPct ?? 0
           const end = w.end ?? w.endMs ?? null
           const endMs = Number.isFinite(end) ? end : null
+          const observedAt = Number.isFinite(w.observedAt) && w.observedAt > 0 ? w.observedAt : (fallbackObs > 0 ? fallbackObs : null)
           return {
             ...w,
             source: 'live',
@@ -2742,6 +2835,7 @@ export class UsageDb {
             remainingPercent: rem,
             remainingPct: rem,
             usedPercent: w.usedPercent ?? Math.max(0, 100 - rem),
+            ...(observedAt != null ? { observedAt } : {}),
             tokens: w.tokens || 0,
             cost: w.cost || 0,
           }
@@ -2782,6 +2876,7 @@ export class UsageDb {
       providers: [...providerMap.values()],
       cloudStatus: status,
       cloudResets: normalizedResets,
+      chatgpt: status?.chatgpt || null,
     }
     this._cloudOverviewMemo = {
       seq: this._mutationSeq,
@@ -3230,17 +3325,45 @@ function mergeCloudStatus(devicesWithStatus) {
 
   const now = Date.now()
   const mergedResets = []
+  let mergedChatgpt = null
   for (const d of eligible) {
+    const devUpdatedAt = Number(d.updatedAt || d.lastSyncAt || d.status?.generatedAt) || 0
+    if (d.status?.chatgpt) {
+      const candidate =
+        Number(d.status.chatgpt.fetchedAt) > 0
+          ? d.status.chatgpt
+          : { ...d.status.chatgpt, fetchedAt: devUpdatedAt }
+      mergedChatgpt = pickFresherChatgptSnapshot(mergedChatgpt, candidate)
+    }
     for (const r of d.status?.resets || []) {
       if (!r || typeof r !== 'object') continue
       const existing = mergedResets.find((m) => sameResetEntry(m, r))
-      const freshWindows = (r.windows || []).filter((w) => !windowIsPast(w, now))
+      const freshWindows = (r.windows || [])
+        .filter((w) => !windowIsPast(w, now))
+        .map((w) => {
+          const period =
+            w.period ||
+            (w.label === '5小时' || w.label === '5h'
+              ? '5h'
+              : w.label === '每周' || w.label === 'wk'
+                ? 'weekly'
+                : w.label === '每月' || w.label === 'mo'
+                  ? 'monthly'
+                  : w.label)
+          const obs = Number.isFinite(w.observedAt) && w.observedAt > 0 ? w.observedAt : devUpdatedAt
+          return { ...w, period, ...(obs > 0 ? { observedAt: obs } : {}) }
+        })
       const freshRenewal = r.renewal && !windowIsPast(r.renewal, now) ? r.renewal : null
       if (!existing) {
-        mergedResets.push({ ...r, windows: freshWindows, renewal: freshRenewal })
+        mergedResets.push({ ...r, windows: freshWindows, renewal: freshRenewal, _updatedAt: devUpdatedAt })
       } else {
-        if ((!Array.isArray(existing.windows) || !existing.windows.length) && freshWindows.length) {
-          existing.windows = freshWindows
+        if (freshWindows.length) {
+          existing.windows = mergeFresherLiveWindows(existing.windows || [], freshWindows, {
+            fallbackA: existing._updatedAt || 0,
+            fallbackB: devUpdatedAt,
+            preferAOnTie: true,
+            now,
+          })
         }
         if (!existing.renewal && freshRenewal) {
           existing.renewal = freshRenewal
@@ -3256,5 +3379,6 @@ function mergeCloudStatus(devicesWithStatus) {
     resets: mergedResets,
     plans: newestWith('plans')?.status?.plans || [],
     resetsTz: resetsSrc?.tz || null,
+    ...(mergedChatgpt ? { chatgpt: mergedChatgpt } : {}),
   }
 }

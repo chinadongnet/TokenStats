@@ -299,8 +299,11 @@ thinking tokens.
 - **Codex desktop logs**: Located under the MSIX package path
   `%LOCALAPPDATA%\Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs\YYYY\MM\DD\codex-desktop-*.log`.
 - **ChatGPT desktop cache**: Windows Codex uses Chromium's Blockfile cache
-  (`data_0..3`, `f_*`), which is not parsed locally; ChatGPT quota and model
-  shares use the live backend API via `~/.codex/auth.json`.
+  (`data_0..3`, `f_*`), which is not parsed locally; ChatGPT quota and
+  90-day multi-scope model shares (`day` / `week` / `month` / `all`,
+  normalized per scope with ambient suggestion noise removed) use the live
+  backend API via `~/.codex/auth.json` with timeout/retry and sync through
+  `status.chatgpt` + per-window `observedAt` freshness timestamps.
 - **Cursor token decryption**: The DPAPI-unwrapped `os_crypt` AES key is cached
   in memory and fetched via `powershell.exe -NoProfile -NonInteractive -Command -`
   (no `-EncodedCommand`).
