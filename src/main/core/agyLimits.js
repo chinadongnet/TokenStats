@@ -1,17 +1,17 @@
 import { execFile } from 'node:child_process'
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { needsShell, resolveBin } from './binResolve.js'
 
 const REFRESH_MS = 60 * 60 * 1000 // between scheduled scrapes (1 hour)
 const RETRY_BASE_MS = 5 * 60 * 1000 // backoff base on failure for non-forced checks
 const AUTH_BACKOFF_MS = 15 * 60 * 1000 // minimum cooldown when agy enters login flow
 const MAX_BACKOFF_MS = 60 * 60 * 1000 // cap backoff at 1 hour
-const RUN_TIMEOUT_MS = 30 * 1000 // one scrape; high-latency networks can exceed 15s
+const RUN_TIMEOUT_MS = 90 * 1000 // cold-start `agy usage` without a shared server takes ~30-45s on Windows
 const MAX_AGE_MS = 2 * 60 * 60 * 1000 // keep live windows valid across hourly refreshes
 
-// When `agy --print /usage` encounters a proxy/network error while verifying
-// stored credentials, agy's internal `waitForAuth` can mistake it for an
+// When `agy` encounters a proxy/network error while verifying stored
+// credentials, agy's internal `waitForAuth` can mistake it for an
 // unauthenticated state ("No valid authentication found (...). Starting login...")
 // and invoke `rundll32 url.dll,FileProtocolHandler https://accounts.google.com/...`
 // to open the system browser.
@@ -20,12 +20,15 @@ const MAX_AGE_MS = 2 * 60 * 60 * 1000 // keep live windows valid across hourly r
 // spawning `rundll32` / opening a browser window. We also watch stdout/stderr and
 // immediately kill the process tree if login output is detected.
 const LOGIN_PROMPT_RE = /ANTIGRAVITY_OPEN_URL:|No valid authentication found|Starting login\.\.\.|Enter the authorization code:/i
+const AUTH_FAIL_RE = /timed out waiting for authentication/i
+const SUB_UNSUPPORTED_RE = /unknown (sub)?command|flag provided but not defined|invalid (choice|command)/i
 
 let latest = null
 let inFlight = null
 let nextAt = 0
 let fails = 0
 let versionChecked = null
+let usageSubUnsupported = false
 
 function headlessAgyEnv() {
   return {
@@ -48,16 +51,29 @@ function killTree(child) {
   }
 }
 
-export function supportsAgyQuotaJson(version) {
+function parseVersion(version) {
   const parts = String(version).match(/\b(\d+)\.(\d+)\.(\d+)\b/)
-  if (!parts) return false
-  const [major, minor, patch] = parts.slice(1).map(Number)
+  if (!parts) return null
+  return parts.slice(1).map(Number)
+}
+
+export function supportsAgyQuotaJson(version) {
+  const parsed = parseVersion(version)
+  if (!parsed) return false
+  const [major, minor, patch] = parsed
   return major > 1 || (major === 1 && (minor > 3 || (minor === 3 && patch >= 5)))
 }
 
-// `agy --print /usage --output-format json` runs a built-in command, not a
-// model generation. It exposes real Gemini 5h and weekly buckets even when
-// no interactive statusLine hook has run (headless sessions don't render it).
+export function supportsAgyUsageSubcommand(version) {
+  const parsed = parseVersion(version)
+  if (!parsed) return false
+  const [major, minor] = parsed
+  return major > 1 || (major === 1 && minor >= 6)
+}
+
+// `agy usage --output-format json` (>=1.6) and `agy --print /usage --output-format json`
+// (>=1.3.5) run a built-in command, not a model generation. They expose real
+// Gemini 5h and weekly buckets even when no interactive statusLine hook has run.
 export function parseAgyQuota(json, observedAt = Date.now()) {
   const groups = json?.command?.data?.groups
   const buckets = Array.isArray(groups)
@@ -75,7 +91,7 @@ export function parseAgyQuota(json, observedAt = Date.now()) {
     const previous = windows.get(label)
     if (!previous || remainingPercent < previous.remainingPercent) windows.set(label, {
       label, windowMinutes: label === '5h' ? 300 : 10080,
-      usedPercent: 100 - remainingPercent, remainingPercent, resetsAt,
+      usedPercent: 100 - remainingPercent, remainingPercent, resetsAt, observedAt,
     })
   }
   return [...windows.values()].sort((a, b) => a.windowMinutes - b.windowMinutes)
@@ -95,17 +111,30 @@ export function primeAgyLimits({ force = false } = {}) {
   if (!force && Date.now() < nextAt) return Promise.resolve(agyLiveWindows())
   nextAt = Date.now() + REFRESH_MS
   const installed = path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe')
-  const command = process.platform === 'win32' && fs.existsSync(installed) ? installed : 'agy'
+  const command = resolveBin('agy', [process.env.AIMON_AGY_BIN, installed])
+  const execCmd = needsShell(command) ? `"${command}"` : command
+  const shellOpts = needsShell(command) ? { shell: true } : {}
   const env = headlessAgyEnv()
   // Older releases treated /usage in print mode as an agent prompt. Query
   // only versions verified to support the built-in JSON command.
   if (!versionChecked) versionChecked = new Promise((resolve) => {
-    execFile(command, ['--version'], { windowsHide: true, timeout: 5000, encoding: 'utf8', env }, (error, stdout) => {
-      resolve(!error && supportsAgyQuotaJson(stdout))
+    execFile(execCmd, ['--version'], { windowsHide: true, timeout: 5000, encoding: 'utf8', env, ...shellOpts }, (error, stdout) => {
+      if (error) {
+        resolve({ json: false, sub: false })
+        return
+      }
+      resolve({
+        json: supportsAgyQuotaJson(stdout),
+        sub: supportsAgyUsageSubcommand(stdout),
+      })
     })
   })
-  inFlight = versionChecked.then((supported) => new Promise((resolve) => {
-    if (!supported) { resolve(agyLiveWindows()); return }
+  inFlight = versionChecked.then((caps) => new Promise((resolve) => {
+    if (!caps?.json && !caps?.sub) { resolve(agyLiveWindows()); return }
+    const useSub = Boolean(caps.sub && !usageSubUnsupported)
+    const args = useSub
+      ? ['usage', '--output-format', 'json']
+      : ['--print', '/usage', '--output-format', 'json']
     let settled = false
     let abortedForAuth = false
     let streamBuf = ''
@@ -116,7 +145,7 @@ export function primeAgyLimits({ force = false } = {}) {
       const base = isAuth ? AUTH_BACKOFF_MS : RETRY_BASE_MS
       const delay = Math.min(MAX_BACKOFF_MS, base * Math.pow(2, Math.min(fails - 1, 4)))
       nextAt = Date.now() + delay
-      console.warn(`[agyLimits] /usage failed (${reason}, ${fails}x); next retry in ${Math.round(delay / 1000)}s`)
+      console.warn(`[agyLimits] ${useSub ? 'usage' : '/usage'} failed (${reason}, ${fails}x); next retry in ${Math.round(delay / 1000)}s`)
     }
     const finish = () => {
       if (settled) return
@@ -125,13 +154,14 @@ export function primeAgyLimits({ force = false } = {}) {
       resolve(agyLiveWindows())
     }
     try {
-      child = execFile(command, ['--print', '/usage', '--output-format', 'json'], {
+      child = execFile(execCmd, args, {
         windowsHide: true,
         timeout: RUN_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
         encoding: 'utf8',
         cwd: os.tmpdir(),
         env,
+        ...shellOpts,
       }, (error, stdout, stderr) => {
         if (abortedForAuth || settled) {
           finish()
@@ -141,6 +171,12 @@ export function primeAgyLimits({ force = false } = {}) {
         if (LOGIN_PROMPT_RE.test(combined)) {
           killTree(child)
           recordFailure('auth-login-suppressed', true)
+          finish()
+          return
+        }
+        if (AUTH_FAIL_RE.test(combined)) {
+          killTree(child)
+          recordFailure('auth-timeout', true)
           finish()
           return
         }
@@ -162,10 +198,18 @@ export function primeAgyLimits({ force = false } = {}) {
           }
         } else {
           if (error.killed) killTree(child)
-          recordFailure(error.killed ? 'timeout' : error.code || 'process-error')
+          if (useSub && SUB_UNSUPPORTED_RE.test(combined)) {
+            usageSubUnsupported = true
+            nextAt = 0
+            console.warn('[agyLimits] usage subcommand unsupported; falling back to --print /usage')
+          } else {
+            recordFailure(error.killed ? 'timeout' : error.code || 'process-error')
+          }
         }
         finish()
       })
+      child.stdin?.on('error', () => {})
+      child.stdin?.end()
       const inspectChunk = (chunk) => {
         if (abortedForAuth || settled) return
         streamBuf = (streamBuf + String(chunk)).slice(-2048)
@@ -188,7 +232,7 @@ export function primeAgyLimits({ force = false } = {}) {
       killTree(child)
       recordFailure('timeout')
       finish()
-    }, RUN_TIMEOUT_MS + 2000)
+    }, RUN_TIMEOUT_MS + 5000)
   })).finally(() => { inFlight = null })
   return inFlight
 }

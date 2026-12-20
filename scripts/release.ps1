@@ -1,4 +1,4 @@
-# TokenStats release pipeline. This is the ONLY way to build an installer.
+﻿# TokenStats release pipeline. This is the ONLY way to build an installer.
 #   npm run release                -> bump, build, package, publish to GitHub, reinstall, relaunch
 #   npm run release -- -NoInstall  -> everything except the local reinstall
 #   npm run release -- -NoBump     -> rebuild the current version (no bump/commit/tag/publish)
@@ -82,13 +82,30 @@ if (-not $NoBump -and -not $NoPublish) {
 
 if ($NoInstall) { Write-Host 'Skipped install (-NoInstall).' -ForegroundColor Yellow; return }
 
-# 4) stop the running app, 5) silent-install over the old one, 6) relaunch
-Get-Process TokenStats -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+# 4) stop the running app gracefully (falls back to force-kill after 15s),
+#    5) silent-install over the old one, 6) relaunch
+$installed = Join-Path $env:LOCALAPPDATA 'Programs\tokenstats\TokenStats.exe'
+$procs = Get-Process TokenStats -ErrorAction SilentlyContinue
+if ($procs) {
+  if (Test-Path $installed) {
+    Write-Host 'Requesting graceful exit (--quit)…' -ForegroundColor Cyan
+    Start-Process -FilePath $installed -ArgumentList '--quit' | Out-Null
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+      if (-not (Get-Process TokenStats -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 300
+    }
+  }
+  $remaining = Get-Process TokenStats -ErrorAction SilentlyContinue
+  if ($remaining) {
+    Write-Host 'Force-stopping remaining TokenStats process(es)…' -ForegroundColor Yellow
+    $remaining | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+  }
+}
 Write-Host 'Installing (silent)…' -ForegroundColor Cyan
 Start-Process -FilePath (Join-Path $root "dist\$dated") -ArgumentList '/S' -Wait
 
-$installed = Join-Path $env:LOCALAPPDATA 'Programs\tokenstats\TokenStats.exe'
 if (Test-Path $installed) {
   Start-Process $installed
   Write-Host "Launched: $installed" -ForegroundColor Green

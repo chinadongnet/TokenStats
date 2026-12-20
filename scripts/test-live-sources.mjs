@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'tokenstats-live-'))
 for (const cli of ['CLAUDE', 'CODEX', 'GEMINI', 'AGY', 'CURSOR']) process.env[`AIMON_${cli}_ROOT`] = path.join(root, cli)
 process.env.AIMON_AGY_DESKTOP_ROOT = path.join(root, 'AGY_DESKTOP')
+process.env.AIMON_CODEX_LOG_ROOT = ''
 process.env.AIMON_CONFIG = path.join(root, 'config.json')
 await fsp.writeFile(process.env.AIMON_CONFIG, '{}')
 const { Store, SWEEP_MS } = await import('../src/main/core/store.js')

@@ -26,25 +26,26 @@ function installedWindowsExe() {
 // registry value name — so passing different path/args to the two makes the
 // tray checkbox report a state the app never wrote.
 function loginItemOpts() {
+  if (app.isPackaged) {
+    return { path: process.execPath, args: [] }
+  }
   const installed = installedWindowsExe()
   if (installed) {
     return { path: installed, args: [] }
-  }
-  if (app.isPackaged) {
-    return { path: process.execPath, args: [] }
   }
   return { path: process.execPath, args: [path.resolve(process.argv[1] || '.')] }
 }
 
 export function isAutoLaunch() {
-  return Boolean(app.getLoginItemSettings(loginItemOpts()).openAtLogin)
+  const s = app.getLoginItemSettings(loginItemOpts())
+  return Boolean(s.openAtLogin) && s.executableWillLaunchAtLogin !== false
 }
 
 // Toggle "start with Windows" — writes/removes an HKCU\...\Run registry entry
 // and persists the user's choice in ~/.tokenstats/config.json.
 export function setAutoLaunch(enabled) {
   const on = Boolean(enabled)
-  app.setLoginItemSettings({ ...loginItemOpts(), openAtLogin: on, name: APP_ID })
+  app.setLoginItemSettings({ ...loginItemOpts(), openAtLogin: on, enabled: on, name: APP_ID })
   const actual = isAutoLaunch()
   saveAutoLaunch(actual)
   return actual
@@ -54,6 +55,8 @@ export function setAutoLaunch(enabled) {
 // If the user has never configured autoLaunch (null in config.json), default to
 // enabled when running the packaged app (or when the installed exe is present)
 // so a tray monitor doesn't silently fail to start after a reboot.
+// Intentionally omits `enabled` here so a user disabling the entry in Windows
+// Task Manager ("Startup apps") is respected instead of overwritten on launch.
 export function ensureAutoLaunch() {
   if (!app.isPackaged && !installedWindowsExe()) return
   try {

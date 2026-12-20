@@ -62,7 +62,11 @@ async function fetchPage(baseUrl, apiKey, startDate, endDate, page, timeoutMs = 
     return await Promise.race([
       (async () => {
         const res = await fetch(url, { headers: { Authorization: `Bearer ${apiKey}` }, signal: ctrl.signal })
-        if (!res.ok) throw new Error(`litellm daily activity HTTP ${res.status}`)
+        if (!res.ok) {
+          const err = new Error(`litellm daily activity HTTP ${res.status}`)
+          err.status = res.status
+          throw err
+        }
         const json = await res.json()
         if (ctrl.signal.aborted) throw new Error('litellm response aborted on timeout')
         return json
@@ -225,6 +229,7 @@ function applyModelSettings(records, modelSettings) {
 // tick just because a settings map lookup happened to run again.
 export function createLitellmPoller({
   id, name, baseUrl, apiKey, color, syncMinutes, getModelSettings,
+  archived = false,
   // Archive hooks (index.js wires them to db.js). Optional so the poller still
   // works without persistence — the headless test scripts don't build any.
   loadArchive, saveArchive,
@@ -249,10 +254,18 @@ export function createLitellmPoller({
   // so the store's "live" indicator uses this real sync time instead.
   let lastChange = null
   let inFlight = null
+  // Auth rejection (401/403) must stay visible. A swallowed failure looks like
+  // the proxy simply has no usage. Other errors still keep the previous cache
+  // without raising a banner — a timeout should not hide real history.
+  let authError = null
 
   function reapply() {
     cache.applied = applyModelSettings(cache.raw, getModelSettings ? getModelSettings() : null)
     return cache.applied
+  }
+
+  if (archived) {
+    reapply()
   }
 
   async function refreshRaw() {
@@ -287,8 +300,17 @@ export function createLitellmPoller({
             // persistence is best-effort; the in-memory set is still correct
           }
         }
-      } catch {
-        // undocumented internal admin API: keep the previous cache on error
+        authError = null
+      } catch (err) {
+        const status = Number(err?.status) || 0
+        if (status === 401 || status === 403) {
+          if (authError?.status !== status) {
+            console.warn(`LiteLLM ${name}: admin key rejected (HTTP ${status})`)
+          }
+          authError = { status }
+        }
+        // Keep the previous cache either way. Auth failures are flagged above
+        // so the popup can show them; a blip must not wipe archived usage.
       }
       reapply()
     })().finally(() => { inFlight = null })
@@ -296,6 +318,7 @@ export function createLitellmPoller({
   }
 
   async function poll({ slackMs = 0 } = {}) {
+    if (archived) return cache.applied
     if (inFlight) {
       await inFlight
       return cache.applied
@@ -305,6 +328,7 @@ export function createLitellmPoller({
   }
 
   async function forceRefresh() {
+    if (archived) return cache.applied
     if (inFlight) {
       await inFlight
       return cache.applied
@@ -342,10 +366,12 @@ export function createLitellmPoller({
     cli: `litellm:${id}`,
     providerId: id,
     enabled: true,
+    archived: !!archived,
     poll,
     forceRefresh,
     reapplySettings,
     liveCandidate,
+    get lastError() { return authError },
     meta: { label: name, color },
   }
 }

@@ -4,7 +4,15 @@ import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { CONFIG_DIR } from './paths.js'
 import { costFor, pricingInfoFor } from './pricing.js'
-import { RESET_PERIODS, ANCHORED_PERIODS } from './subscriptions.js'
+import {
+  RESET_PERIODS,
+  ANCHORED_PERIODS,
+  mergeFresherLiveWindows,
+  pickFresherChatgptSnapshot,
+  foldChatgptLiveIntoCodex,
+} from './subscriptions.js'
+import { decodeArchiveJson, encodeArchiveJson, isCompressedArchive } from './archiveCodec.js'
+import { writeFileAtomicSync } from './atomicWrite.js'
 
 const require = createRequire(import.meta.url)
 
@@ -65,6 +73,7 @@ CREATE TABLE IF NOT EXISTS litellm_providers (
   color        TEXT    NOT NULL DEFAULT '#f59e0b',
   sync_minutes INTEGER NOT NULL DEFAULT 60,
   enabled      INTEGER NOT NULL DEFAULT 1,
+  archived     INTEGER NOT NULL DEFAULT 0,
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
@@ -198,6 +207,8 @@ function migrateSchema(db) {
   const cursorArchiveCols = columns('cursor_usage_archive')
   if (!cursorArchiveCols.has('updated_at')) db.run('ALTER TABLE cursor_usage_archive ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
   if (!cursorArchiveCols.has('backfill_before_ms')) db.run('ALTER TABLE cursor_usage_archive ADD COLUMN backfill_before_ms INTEGER NOT NULL DEFAULT 0')
+  const lp = columns('litellm_providers')
+  if (!lp.has('archived')) db.run('ALTER TABLE litellm_providers ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
   if (!subs.has('reset_periods')) {
     db.run('ALTER TABLE subscriptions ADD COLUMN reset_periods TEXT')
     // Quota windows were briefly a single-select `reset_period` column before
@@ -332,11 +343,11 @@ export class UsageDb {
   _recoverAfterExportFailure() {
     try {
       if (this.db && this.db.db) {
-        this.db.exec('SELECT 1')
+        this.db.exec('SELECT 1 FROM usage_hourly LIMIT 1')
         return
       }
     } catch {
-      // handle is closed or poisoned after failed export()
+      // handle is closed, empty, or poisoned after failed export()
     }
     try {
       this._reopenFromDisk()
@@ -433,24 +444,42 @@ export class UsageDb {
       if (hasStaleRootRows) {
         this.db.run(`DELETE FROM usage_root_hourly WHERE cli NOT IN (${ARCHIVED_LOCAL_CLI_SQL}) AND root NOT LIKE 'alias:%'`)
       }
+      let migratedCursorGzip = false
+      if (!this.hasMigration('cursor-archive-gzip-v1')) {
+        const archiveRows = this.rows('SELECT user_id, records_json FROM cursor_usage_archive')
+        for (const r of archiveRows) {
+          if (!r?.records_json || isCompressedArchive(r.records_json)) continue
+          this.db.run(
+            'UPDATE cursor_usage_archive SET records_json = ? WHERE user_id = ?',
+            [encodeArchiveJson(r.records_json), r.user_id]
+          )
+          migratedCursorGzip = true
+        }
+        this.markMigration('cursor-archive-gzip-v1')
+      }
       const fl = this.rows('PRAGMA freelist_count')[0]?.freelist_count || 0
-      if (hasStaleRootRows || fl > 1000) {
+      if (hasStaleRootRows || migratedCursorGzip || fl > 1000) {
         this.db.run('VACUUM')
         this._lastCompactAt = Date.now()
         this.persist()
       }
-    } else if (!this.hasMigration('hourly-cloud-refresh-v1')) {
-      // Fresh DB: mark the legacy-interval migration as applied in-memory (no
-      // eager disk write) so custom <60m intervals configured on a new install
-      // are never overwritten to 60 on the next launch.
-      this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['hourly-cloud-refresh-v1'])
+    } else {
+      if (!this.hasMigration('hourly-cloud-refresh-v1')) {
+        // Fresh DB: mark the legacy-interval migration as applied in-memory (no
+        // eager disk write) so custom <60m intervals configured on a new install
+        // are never overwritten to 60 on the next launch.
+        this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['hourly-cloud-refresh-v1'])
+      }
+      if (!this.hasMigration('cursor-archive-gzip-v1')) {
+        this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['cursor-archive-gzip-v1'])
+      }
     }
     return this
   }
 
   // Current-device cloud rows that sit inside a local CLI's hourly span but
   // are missing from usage_hourly. Used so a later no-op ingest still repairs
-  // the MacBook/device view after a stale account sync.
+  // the current device view after a stale account sync or parser filter change.
   _currentDeviceCloudStale() {
     const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
     if (!curDev?.id) return false
@@ -806,14 +835,12 @@ export class UsageDb {
     }
     // Zero-copy view over the exported Uint8Array instead of duplicating 43-76 MB.
     const data = Buffer.from(exported.buffer, exported.byteOffset, exported.byteLength)
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
-    const tmpPath = `${this.dbPath}.${process.pid}.tmp`
-    fs.writeFileSync(tmpPath, data)
-    try {
-      fs.renameSync(tmpPath, this.dbPath)
-    } catch {
-      fs.writeFileSync(this.dbPath, data)
-      try { fs.unlinkSync(tmpPath) } catch {}
+    const ok = writeFileAtomicSync(this.dbPath, data)
+    if (!ok) {
+      console.error(`usage db atomic write failed for ${this.dbPath}; retrying later`)
+      this._dirty = true
+      this.schedulePersist(10000)
+      return
     }
     this._dirty = false
   }
@@ -832,7 +859,7 @@ export class UsageDb {
   // id absent -> insert a new provider (deterministic id from baseUrl so
   // configuring the same LiteLLM proxy on multiple devices shares the same
   // cross-device CLI identity); id present -> update in place.
-  upsertLitellmProvider({ id, name, baseUrl, apiKey, color, syncMinutes, enabled }) {
+  upsertLitellmProvider({ id, name, baseUrl, apiKey, color, syncMinutes, enabled, archived }) {
     const now = Date.now()
     const existing = id ? this.getLitellmProvider(id) : null
     let resolvedId = existing ? id : id || null
@@ -848,19 +875,20 @@ export class UsageDb {
       color: color || '#f59e0b',
       syncMinutes: Number(syncMinutes) > 0 ? Number(syncMinutes) : 60,
       enabled: enabled !== false ? 1 : 0,
+      archived: archived === undefined ? (existing?.archived ? 1 : 0) : (archived ? 1 : 0),
     }
     if (existing) {
       this.db.run(
-        'UPDATE litellm_providers SET name=?, base_url=?, api_key=?, color=?, sync_minutes=?, enabled=?, updated_at=? WHERE id=?',
-        [row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, now, row.id]
+        'UPDATE litellm_providers SET name=?, base_url=?, api_key=?, color=?, sync_minutes=?, enabled=?, archived=?, updated_at=? WHERE id=?',
+        [row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, row.archived, now, row.id]
       )
       if (existing.enabled && !row.enabled) {
         this.queueCloudPruneCli('litellm:' + row.id, { persist: false })
       }
     } else {
       this.db.run(
-        'INSERT INTO litellm_providers (id,name,base_url,api_key,color,sync_minutes,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
-        [row.id, row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, now, now]
+        'INSERT INTO litellm_providers (id,name,base_url,api_key,color,sync_minutes,enabled,archived,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+        [row.id, row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, row.archived, now, now]
       )
     }
     this.persist()
@@ -1190,7 +1218,7 @@ export class UsageDb {
       if (uid) {
         this._touchCursorArchiveUser(uid, false)
       }
-      const parsed = JSON.parse(row.records_json)
+      const parsed = JSON.parse(decodeArchiveJson(row.records_json))
       const out = uid ? parsed.map((r) => (r && r.userId === uid ? r : { ...r, userId: uid })) : parsed
       const backfillBeforeMs = Number(row.backfill_before_ms) || 0
       if (backfillBeforeMs > 0) {
@@ -1226,9 +1254,10 @@ export class UsageDb {
           )
     const nextJson = JSON.stringify(tagged)
     const existingRow = this.rows('SELECT records_json, backfill_before_ms FROM cursor_usage_archive WHERE user_id = ?', [userId])[0]
+    const existingJson = existingRow?.records_json ? decodeArchiveJson(existingRow.records_json) : null
     if (
       existingRow &&
-      existingRow.records_json === nextJson &&
+      existingJson === nextJson &&
       (Number(existingRow.backfill_before_ms) || 0) === resolvedBackfill
     ) {
       this._touchCursorArchiveUser(uid || userId, true)
@@ -1242,9 +1271,9 @@ export class UsageDb {
         .sort()
         .join('\n')
     let prevRecords = []
-    if (existingRow?.records_json) {
+    if (existingJson) {
       try {
-        prevRecords = JSON.parse(existingRow.records_json)
+        prevRecords = JSON.parse(existingJson)
       } catch {
         prevRecords = []
       }
@@ -1255,7 +1284,7 @@ export class UsageDb {
     this.db.run(
       `INSERT INTO cursor_usage_archive (user_id, records_json, updated_at, backfill_before_ms) VALUES (?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET records_json=excluded.records_json, updated_at=excluded.updated_at, backfill_before_ms=excluded.backfill_before_ms`,
-      [userId, nextJson, updatedAt, resolvedBackfill]
+      [userId, encodeArchiveJson(nextJson), updatedAt, resolvedBackfill]
     )
     if (nextHist !== prevHist) {
       this.getCloudSync()
@@ -1284,7 +1313,7 @@ export class UsageDb {
         const row = this.rows('SELECT records_json FROM cursor_usage_archive WHERE user_id = ?', [a.user_id])[0]
         let parsed = []
         try {
-          parsed = JSON.parse(row?.records_json || '[]')
+          parsed = JSON.parse(decodeArchiveJson(row?.records_json || '[]'))
         } catch {
           parsed = []
         }
@@ -2747,10 +2776,13 @@ export class UsageDb {
     const allScope = this.cloudTotalsSince(0, eff, owners)
 
     const devices = this.listCloudDevices()
+    const singleDev = eff === 'account' ? null : devices.find((d) => d.id === eff) || null
     const status =
       eff === 'account'
         ? mergeCloudStatus(devices.filter((d) => !d.revoked && d.status))
-        : devices.find((d) => d.id === eff)?.status || null
+        : singleDev?.status
+          ? { ...singleDev.status, updatedAt: singleDev.updatedAt || singleDev.lastSyncAt || singleDev.status.generatedAt || 0 }
+          : null
 
     const providerMap = new Map()
     for (const p of this.listLitellmProviders()) {
@@ -2771,11 +2803,13 @@ export class UsageDb {
       }
     }
 
+    const statusUpdatedAt = Number(status?.updatedAt || status?.generatedAt) || 0
     const normalizedResets = (status?.resets || []).map((r) => {
       const bindings =
         Array.isArray(r.bindings) && r.bindings.length
           ? r.bindings
           : (r.clis || []).map((cli) => ({ cli, models: null }))
+      const fallbackObs = Number(r._updatedAt) || statusUpdatedAt || 0
       return {
         ...r,
         name: r.planName || r.name || 'Plan',
@@ -2790,6 +2824,7 @@ export class UsageDb {
           const rem = w.remainingPercent ?? w.remainingPct ?? 0
           const end = w.end ?? w.endMs ?? null
           const endMs = Number.isFinite(end) ? end : null
+          const observedAt = Number.isFinite(w.observedAt) && w.observedAt > 0 ? w.observedAt : (fallbackObs > 0 ? fallbackObs : null)
           return {
             ...w,
             source: 'live',
@@ -2801,6 +2836,7 @@ export class UsageDb {
             remainingPercent: rem,
             remainingPct: rem,
             usedPercent: w.usedPercent ?? Math.max(0, 100 - rem),
+            ...(observedAt != null ? { observedAt } : {}),
             tokens: w.tokens || 0,
             cost: w.cost || 0,
           }
@@ -2841,6 +2877,7 @@ export class UsageDb {
       providers: [...providerMap.values()],
       cloudStatus: status,
       cloudResets: normalizedResets,
+      chatgpt: status?.chatgpt || null,
     }
     this._cloudOverviewMemo = {
       seq: this._mutationSeq,
@@ -2856,7 +2893,7 @@ export class UsageDb {
 
   // ---- queries for the report ---------------------------------------------
 
-  rows(sql, params = []) {
+  _rowsOnce(sql, params = []) {
     this._ensureOpen()
     let stmt = null
     try {
@@ -2871,6 +2908,31 @@ export class UsageDb {
       if (stmt) {
         try { stmt.free() } catch {}
       }
+    }
+  }
+
+  rows(sql, params = []) {
+    try {
+      return this._rowsOnce(sql, params)
+    } catch (err) {
+      if (!this._recovering && /no such table/i.test(err?.message || '')) {
+        this._recovering = true
+        try {
+          const check = this._rowsOnce(
+            "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name IN ('usage_hourly','cloud_sync')"
+          )[0]
+          if ((Number(check?.c) || 0) < 2) {
+            console.error('usage db missing core tables; reopening from disk and re-running schema:', err.message)
+            this._reopenFromDisk()
+            return this._rowsOnce(sql, params)
+          }
+        } catch (recoverErr) {
+          console.error('usage db table recovery failed:', recoverErr)
+        } finally {
+          this._recovering = false
+        }
+      }
+      throw err
     }
   }
 
@@ -3042,6 +3104,7 @@ function mapProviderRow(r) {
     color: r.color,
     syncMinutes: r.sync_minutes,
     enabled: !!r.enabled,
+    archived: !!r.archived,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   }
@@ -3263,17 +3326,45 @@ function mergeCloudStatus(devicesWithStatus) {
 
   const now = Date.now()
   const mergedResets = []
+  let mergedChatgpt = null
   for (const d of eligible) {
+    const devUpdatedAt = Number(d.updatedAt || d.lastSyncAt || d.status?.generatedAt) || 0
+    if (d.status?.chatgpt) {
+      const candidate =
+        Number(d.status.chatgpt.fetchedAt) > 0
+          ? d.status.chatgpt
+          : { ...d.status.chatgpt, fetchedAt: devUpdatedAt }
+      mergedChatgpt = pickFresherChatgptSnapshot(mergedChatgpt, candidate)
+    }
     for (const r of d.status?.resets || []) {
       if (!r || typeof r !== 'object') continue
       const existing = mergedResets.find((m) => sameResetEntry(m, r))
-      const freshWindows = (r.windows || []).filter((w) => !windowIsPast(w, now))
+      const freshWindows = (r.windows || [])
+        .filter((w) => !windowIsPast(w, now))
+        .map((w) => {
+          const period =
+            w.period ||
+            (w.label === '5小时' || w.label === '5h'
+              ? '5h'
+              : w.label === '每周' || w.label === 'wk'
+                ? 'weekly'
+                : w.label === '每月' || w.label === 'mo'
+                  ? 'monthly'
+                  : w.label)
+          const obs = Number.isFinite(w.observedAt) && w.observedAt > 0 ? w.observedAt : devUpdatedAt
+          return { ...w, period, ...(obs > 0 ? { observedAt: obs } : {}) }
+        })
       const freshRenewal = r.renewal && !windowIsPast(r.renewal, now) ? r.renewal : null
       if (!existing) {
-        mergedResets.push({ ...r, windows: freshWindows, renewal: freshRenewal })
+        mergedResets.push({ ...r, windows: freshWindows, renewal: freshRenewal, _updatedAt: devUpdatedAt })
       } else {
-        if ((!Array.isArray(existing.windows) || !existing.windows.length) && freshWindows.length) {
-          existing.windows = freshWindows
+        if (freshWindows.length) {
+          existing.windows = mergeFresherLiveWindows(existing.windows || [], freshWindows, {
+            fallbackA: existing._updatedAt || 0,
+            fallbackB: devUpdatedAt,
+            preferAOnTie: true,
+            now,
+          })
         }
         if (!existing.renewal && freshRenewal) {
           existing.renewal = freshRenewal
@@ -3286,8 +3377,9 @@ function mergeCloudStatus(devicesWithStatus) {
     updatedAt: newest.updatedAt,
     appVersion: newest.status?.appVersion || newest.appVersion || null,
     cliMeta,
-    resets: mergedResets,
+    resets: foldChatgptLiveIntoCodex(mergedResets, { now }),
     plans: newestWith('plans')?.status?.plans || [],
     resetsTz: resetsSrc?.tz || null,
+    ...(mergedChatgpt ? { chatgpt: mergedChatgpt } : {}),
   }
 }

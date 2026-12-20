@@ -50,7 +50,7 @@ function windowLabel(min) {
   return `${min}m`
 }
 
-function normalizeWindow(w) {
+function normalizeWindow(w, observedAt = null) {
   if (!w || typeof w.used_percent !== 'number') return null
   const used = Math.max(0, Math.min(100, w.used_percent))
   return {
@@ -59,6 +59,7 @@ function normalizeWindow(w) {
     usedPercent: used,
     remainingPercent: Math.max(0, 100 - used),
     resetsAt: typeof w.resets_at === 'number' ? w.resets_at * 1000 : null, // s -> ms
+    ...(Number.isFinite(observedAt) && observedAt > 0 ? { observedAt } : {}),
   }
 }
 
@@ -76,9 +77,10 @@ function normalizeWindow(w) {
 export function codexResetWindows() {
   const rl = latestLimits?.rate_limits
   if (!rl || typeof rl !== 'object') return []
+  const observedAt = Number.isFinite(Number(latestLimits?.ts)) ? Number(latestLimits.ts) : null
   const byWindow = new Map()
   for (const w of Object.values(rl)) {
-    const win = normalizeWindow(w)
+    const win = normalizeWindow(w, observedAt)
     // Same window reported under two keys: keep the first (they agree).
     if (win && !byWindow.has(win.windowMinutes)) byWindow.set(win.windowMinutes, win)
   }
@@ -154,7 +156,11 @@ export const codex = {
     const base = path.basename(file)
     if (base.startsWith('rollout-') && (base.endsWith('.jsonl') || base.endsWith('.jsonl.zst'))) return true
     if (!base.endsWith('.log')) return false
-    return file.replace(/\\/g, '/').includes('/com.openai.codex/')
+    const normFile = file.replace(/\\/g, '/')
+    return (
+      normFile.includes('/com.openai.codex/') ||
+      (/\/codex\/logs\//i.test(normFile) && base.startsWith('codex-desktop-'))
+    )
   },
 
   parseLine(line, state, file) {

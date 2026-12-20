@@ -9,7 +9,6 @@ const DEFAULT_SYNC_MINUTES = 60
 // The 5 fixed built-in CLIs a subscription can bind to (mirrors Report.jsx's FIXED_CLI).
 const FIXED_SOURCES = [
   { id: 'claude', label: 'Claude Code' },
-  { id: 'chatgpt', label: 'ChatGPT' },
   { id: 'codex', label: 'Codex' },
   { id: 'gemini', label: 'Gemini' },
   { id: 'agy', label: 'Antigravity' },
@@ -20,7 +19,7 @@ const FIXED_SOURCES = [
 // (picked by the user, with a key-alias + model filter) so it has no preset clis.
 const SUB_PRESETS = [
   { key: 'claude', name: 'Claude', clis: ['claude'] },
-  { key: 'chatgpt', name: 'ChatGPT', clis: ['chatgpt'] },
+  { key: 'chatgpt', name: 'ChatGPT', clis: ['codex'] },
   { key: 'google', name: 'Google AI', clis: ['gemini', 'agy'] },
   { key: 'cursor', name: 'Cursor', clis: ['cursor'] },
   { key: 'mimo', name: 'Mimo Token Plan', clis: [] },
@@ -131,6 +130,7 @@ export default function Settings() {
   // Antigravity (agy) live-quota integration state
   const [agy, setAgy] = useState(null) // null = loading; else getAgyQuotaState()
   const [agyBusy, setAgyBusy] = useState(false)
+  const [agyError, setAgyError] = useState('')
 
   // subscription plans
   const [subs, setSubs] = useState(null) // null = loading
@@ -183,8 +183,12 @@ export default function Settings() {
   useEffect(() => { window.api.agyGetState().then(setAgy) }, [])
   async function toggleAgy(on) {
     setAgyBusy(true)
+    setAgyError('')
     try {
       const res = await window.api.agySetEnabled(on)
+      if (res && res.ok === false) {
+        setAgyError(t('set.agyErr.' + res.reason))
+      }
       // enable/disable returns the fresh state (minus the leading ok flag)
       setAgy(res && res.agyFound !== undefined ? res : await window.api.agyGetState())
     } finally {
@@ -241,6 +245,11 @@ export default function Settings() {
 
   async function toggleEnabled(p) {
     await window.api.litellmSaveProvider({ ...p, enabled: !p.enabled })
+    await load()
+  }
+
+  async function toggleArchived(p) {
+    await window.api.litellmSaveProvider({ ...p, archived: !p.archived })
     await load()
   }
 
@@ -454,7 +463,8 @@ export default function Settings() {
     if (!agy.enabled) return t('set.agyQuotaHint')
     if (agy.mirrorAgeMs == null) return t('set.agyEnabledWaiting')
     const mins = Math.max(0, Math.round(agy.mirrorAgeMs / 60000))
-    return t(agy.mirrorAgeMs > 2 * 3600000 ? 'set.agyEnabledStale' : 'set.agyEnabledFresh', { mins })
+    const base = t(agy.mirrorAgeMs > 2 * 3600000 ? 'set.agyEnabledStale' : 'set.agyEnabledFresh', { mins })
+    return agy.hookActive === false ? `${base} · ${t('set.agyHookPaused')}` : base
   })()
   const agyDisabled = agyBusy || !agy || !agy.agyFound || (agy.foreign && !agy.enabled)
 
@@ -515,6 +525,7 @@ export default function Settings() {
           <div className="field grow">
             <label>&nbsp;</label>
             <div className="muted small" style={{ marginTop: 7 }}>{agyStatus}</div>
+            {agyError && <div className="small" style={{ marginTop: 4, color: 'var(--crit)' }}>{agyError}</div>}
           </div>
         </div>
         <UpdateRow />
@@ -652,16 +663,18 @@ export default function Settings() {
                 <div className="provider-title">
                   <span className="dot" style={{ background: p.color }} />
                   {p.name}
+                  {p.archived && <span className="muted small"> {t('set.archivedTag')}</span>}
                   {!p.enabled && <span className="muted small"> {t('set.disabled')}</span>}
                 </div>
                 <div className="rep-actions">
                   <button className="btn" onClick={() => toggleExpanded(p)}>{expanded === p.id ? t('set.hideModels') : t('set.modelsBtn')}</button>
+                  <button className="btn" onClick={() => toggleArchived(p)}>{p.archived ? t('set.unarchive') : t('set.archive')}</button>
                   <button className="btn" onClick={() => toggleEnabled(p)}>{p.enabled ? t('set.disable') : t('set.enable')}</button>
                   <button className="btn" onClick={() => startEdit(p)}>{t('common.edit')}</button>
                   <button className="btn danger" onClick={() => deleteProvider(p)}>{t('common.delete')}</button>
                 </div>
               </div>
-              <div className="provider-meta">{t('set.syncsEvery', { url: p.baseUrl, min: p.syncMinutes })}</div>
+              <div className="provider-meta">{p.archived ? t('set.archivedMeta') : t('set.syncsEvery', { url: p.baseUrl, min: p.syncMinutes })}</div>
 
               {expanded === p.id && (
                 <ModelList
@@ -991,6 +1004,7 @@ function SubForm({ draft, setDraft, providers, onSave, onCancel, saving }) {
 
   const sources = [
     ...FIXED_SOURCES,
+    ...(draft.bindings.some((b) => b.cli === 'chatgpt') ? [{ id: 'chatgpt', label: 'ChatGPT' }] : []),
     ...providers.filter((p) => p.enabled).map((p) => ({ id: 'litellm:' + p.id, label: p.name, provider: p })),
   ]
 
