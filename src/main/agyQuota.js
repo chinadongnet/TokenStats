@@ -10,6 +10,7 @@
 // via the Settings toggle, reversible, and it never clobbers a statusLine the
 // user set themselves.
 
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -119,6 +120,7 @@ export function getAgyQuotaState() {
   if (!cfg) return { agyFound: false, enabled: false, foreign: false, mirrorAgeMs: null }
   const cmd = (cfg.statusLine && cfg.statusLine.command) || ''
   const enabled = cmd === OUR_COMMAND
+  const hookActive = enabled && cfg.statusLine?.enabled !== false
   let mirrorAgeMs = null
   try {
     mirrorAgeMs = Date.now() - fs.statSync(AGY_MIRROR_PATH).mtimeMs
@@ -127,7 +129,7 @@ export function getAgyQuotaState() {
   }
   const liveAge = agyQuotaAgeMs()
   if (liveAge != null) mirrorAgeMs = mirrorAgeMs == null ? liveAge : Math.min(mirrorAgeMs, liveAge)
-  return { agyFound: true, enabled, foreign: !!cmd && !enabled, mirrorAgeMs }
+  return { agyFound: true, enabled, hookActive, foreign: !!cmd && !enabled, mirrorAgeMs }
 }
 
 // Install our hook as agy's statusLine command. Refuses (ok:false) if agy isn't
@@ -138,6 +140,14 @@ export function enableAgyQuota() {
   if (!cfg) return { ok: false, reason: 'notfound' }
   const cur = (cfg.statusLine && cfg.statusLine.command) || ''
   if (cur && cur !== OUR_COMMAND) return { ok: false, reason: 'foreign' }
+  if (process.platform === 'win32') {
+    if (HOOK_PATH.includes(' ')) return { ok: false, reason: 'space' }
+    try {
+      execFileSync('where.exe', ['node'], { windowsHide: true, timeout: 3000, stdio: 'ignore' })
+    } catch {
+      return { ok: false, reason: 'nonode' }
+    }
+  }
   writeHookFile()
   // Record the pre-existing statusLine (an object with no command can still
   // carry the user's own options, e.g. enabled:false) so disable can put it
@@ -200,16 +210,14 @@ export function ensureAgyHook() {
 export function agyResetWindows() {
   // The integration being off is the user saying "don't show this" — a mirror
   // left behind by an earlier session must not keep the card alive.
-  try {
-    if (!getAgyQuotaState().enabled) return []
-  } catch {
-    return []
-  }
   let d
   let mtimeMs
   try {
+    const state = getAgyQuotaState()
+    if (!state.enabled) return []
     const live = agyLiveWindows()
     if (live.length) return live
+    if (!state.hookActive) return []
     mtimeMs = fs.statSync(AGY_MIRROR_PATH).mtimeMs
     if (Date.now() - mtimeMs > 2 * 60 * 60 * 1000) return []
     d = JSON.parse(fs.readFileSync(AGY_MIRROR_PATH, 'utf8'))

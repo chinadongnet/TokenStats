@@ -131,6 +131,7 @@ export default function Settings() {
   // Antigravity (agy) live-quota integration state
   const [agy, setAgy] = useState(null) // null = loading; else getAgyQuotaState()
   const [agyBusy, setAgyBusy] = useState(false)
+  const [agyError, setAgyError] = useState('')
 
   // subscription plans
   const [subs, setSubs] = useState(null) // null = loading
@@ -183,8 +184,12 @@ export default function Settings() {
   useEffect(() => { window.api.agyGetState().then(setAgy) }, [])
   async function toggleAgy(on) {
     setAgyBusy(true)
+    setAgyError('')
     try {
       const res = await window.api.agySetEnabled(on)
+      if (res && res.ok === false) {
+        setAgyError(t('set.agyErr.' + res.reason))
+      }
       // enable/disable returns the fresh state (minus the leading ok flag)
       setAgy(res && res.agyFound !== undefined ? res : await window.api.agyGetState())
     } finally {
@@ -454,7 +459,8 @@ export default function Settings() {
     if (!agy.enabled) return t('set.agyQuotaHint')
     if (agy.mirrorAgeMs == null) return t('set.agyEnabledWaiting')
     const mins = Math.max(0, Math.round(agy.mirrorAgeMs / 60000))
-    return t(agy.mirrorAgeMs > 2 * 3600000 ? 'set.agyEnabledStale' : 'set.agyEnabledFresh', { mins })
+    const base = t(agy.mirrorAgeMs > 2 * 3600000 ? 'set.agyEnabledStale' : 'set.agyEnabledFresh', { mins })
+    return agy.hookActive === false ? `${base} · ${t('set.agyHookPaused')}` : base
   })()
   const agyDisabled = agyBusy || !agy || !agy.agyFound || (agy.foreign && !agy.enabled)
 
@@ -515,6 +521,7 @@ export default function Settings() {
           <div className="field grow">
             <label>&nbsp;</label>
             <div className="muted small" style={{ marginTop: 7 }}>{agyStatus}</div>
+            {agyError && <div className="small" style={{ marginTop: 4, color: 'var(--crit)' }}>{agyError}</div>}
           </div>
         </div>
         <UpdateRow />
