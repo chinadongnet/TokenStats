@@ -1124,6 +1124,65 @@ export function foldChatgptLiveIntoCodex(entries, { now = Date.now() } = {}) {
   return out
 }
 
+// Recompute each live window's `tokens`, `cost`, and `turns` from the active
+// view's record index (`planRecordIndex`). When a remote device's fresher quota
+// observation wins in the account-wide view (or folds into Codex), this keeps
+// the winning quota percentage & reset span while restoring accurate usage
+// counters across all records in the selected view.
+export function hydrateResetWindowUsage(entries, index, nowMs = Date.now(), { onlyIfEmpty = false } = {}) {
+  if (!Array.isArray(entries) || !index) return entries || []
+  const recordsForEntry = (entry) => {
+    if (entry?.id && index.byPlan?.has(entry.id)) {
+      return index.byPlan.get(entry.id) || []
+    }
+    const clis = [
+      ...new Set(
+        (entry?.bindings || [])
+          .map((b) => b?.cli)
+          .concat(entry?.clis || [])
+          .filter(Boolean)
+      ),
+    ]
+    if (!clis.length) return []
+    if (clis.length === 1) return index.byCli?.get(clis[0]) || []
+    const merged = []
+    for (const c of clis) {
+      const arr = index.byCli?.get(c)
+      if (arr && arr.length) merged.push(...arr)
+    }
+    merged.sort((a, b) => a.ts - b.ts)
+    return merged
+  }
+  return entries.map((e) => {
+    if (!e || !Array.isArray(e.windows) || !e.windows.length) return e
+    const rs = recordsForEntry(e)
+    const windows = e.windows.map((w) => {
+      if (!w || w.source !== 'live') return w
+      if (onlyIfEmpty && ((Number(w.tokens) || 0) > 0 || (Number(w.cost) || 0) > 0)) return w
+      const end = w.end ?? w.endMs ?? null
+      const periodMs = Number(w.periodMs) || 0
+      const start = Number.isFinite(w.start)
+        ? w.start
+        : Number.isFinite(w.startMs)
+          ? w.startMs
+          : Number.isFinite(end) && periodMs > 0
+            ? end - periodMs
+            : null
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return w
+      const usage = usageIn(rs, start, Math.min(end, nowMs))
+      return {
+        ...w,
+        start,
+        end,
+        endMs: end,
+        msToReset: Math.max(0, end - nowMs),
+        ...usage,
+      }
+    })
+    return { ...e, windows }
+  })
+}
+
 function cursorApiRenewal(windows, nowMs) {
   const month = (windows || []).find(
     (w) => w.source === 'live' && w.period === 'monthly' && w.open && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > nowMs

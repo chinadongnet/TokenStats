@@ -22,6 +22,7 @@ import {
   reconcileOpenAiQuotaWindows,
   pickFresherChatgptSnapshot,
   foldChatgptLiveIntoCodex,
+  hydrateResetWindowUsage,
   planRecordIndex,
 } from './core/subscriptions.js'
 import { migrateLegacyLitellmConfig } from './core/migrateLitellm.js'
@@ -1133,18 +1134,22 @@ function computeResetsForView(deviceId = null) {
 
   if (eff === 'account') {
     const mergedLocal = mergeLiveLimits(entries, buildLiveByCli(), now, labels, index)
-    return foldChatgptLiveIntoCodex(
+    const merged = foldChatgptLiveIntoCodex(
       mergeCloudResetsIntoEntries(mergedLocal, cloudResets, { preferExistingLive: true }),
       { now }
     )
+    return hydrateResetWindowUsage(merged, index, now)
   }
 
   // Specific remote device: overlay that device's synced live quota windows and
-  // append any remote-only synthetic live quota entries.
-  return foldChatgptLiveIntoCodex(
+  // append any remote-only synthetic live quota entries. Keep exact remote
+  // per-turn counters when present; backfill from device records if empty
+  // (e.g. when a synthetic live:chatgpt window folded into ChatGPT Plus).
+  const remoteMerged = foldChatgptLiveIntoCodex(
     mergeCloudResetsIntoEntries(entries, cloudResets, { preferExistingLive: false }),
     { now }
   )
+  return hydrateResetWindowUsage(remoteMerged, index, now, { onlyIfEmpty: true })
 }
 
 function broadcastDeviceView() {

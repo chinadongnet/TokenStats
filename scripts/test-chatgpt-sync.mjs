@@ -29,6 +29,8 @@ const {
   reconcileOpenAiQuotaWindows,
   pickFresherChatgptSnapshot,
   foldChatgptLiveIntoCodex,
+  hydrateResetWindowUsage,
+  planRecordIndex,
 } = await import('../src/main/core/subscriptions.js')
 const { buildStatusSnapshot } = await import('../src/main/core/cloudSync.js')
 const { UsageDb } = await import('../src/main/core/db.js')
@@ -360,5 +362,67 @@ const mergedTie = mergeFresherLiveWindows(
   { now }
 )
 assert.equal(mergedTie[0].remainingPercent, 48)
+
+// 7. hydrateResetWindowUsage recomputes account-wide tokens/cost after a
+//    fresher remote window wins (never replacing 300 account tokens with a
+//    single remote device's 100 tokens).
+const acctSubs = [
+  {
+    id: 'sub-acct-plus',
+    name: 'ChatGPT Plus',
+    monthlyUsd: 20,
+    startDate: '2026-10-01',
+    active: true,
+    bindings: [{ cli: 'codex' }],
+    resetPeriods: ['5h'],
+  },
+]
+const winStart = reset5h - 5 * 3600 * 1000
+const acctRecords = [
+  { cli: 'codex', model: 'gpt-6.3-astra', ts: now - 20 * 60000, input: 150, output: 50, cacheRead: 0, cacheCreate: 0, total: 200, cost: 2.0, turns: 2 },
+  { cli: 'codex', model: 'gpt-6.3-astra', ts: now - 10 * 60000, input: 80, output: 20, cacheRead: 0, cacheCreate: 0, total: 100, cost: 1.0, turns: 1 },
+]
+const acctIdx = planRecordIndex(acctSubs, acctRecords, now)
+const localWin = {
+  period: '5h',
+  source: 'live',
+  open: true,
+  start: winStart,
+  end: reset5h,
+  periodMs: 5 * 3600 * 1000,
+  remainingPercent: 80,
+  usedPercent: 20,
+  observedAt: now - 600000,
+  tokens: 300,
+  cost: 3.0,
+  turns: 3,
+}
+const remoteFresherWin = {
+  period: '5h',
+  source: 'live',
+  open: true,
+  startMs: winStart,
+  end: reset5h,
+  endMs: reset5h,
+  periodMs: 5 * 3600 * 1000,
+  remainingPercent: 48,
+  usedPercent: 52,
+  observedAt: now,
+  tokens: 100,
+  cost: 1.0,
+  turns: 1,
+}
+const winningWindows = mergeFresherLiveWindows([localWin], [remoteFresherWin], { preferAOnTie: true, now })
+assert.equal(winningWindows[0].remainingPercent, 48)
+assert.equal(winningWindows[0].tokens, 100, 'raw remote window carries single-device count before hydration')
+const hydrated = hydrateResetWindowUsage(
+  [{ id: 'sub-acct-plus', bindings: [{ cli: 'codex' }], windows: winningWindows }],
+  acctIdx,
+  now
+)
+assert.equal(hydrated[0].windows[0].remainingPercent, 48, 'hydrated window keeps fresher remote remaining%')
+assert.equal(hydrated[0].windows[0].tokens, 300, 'hydrated window restores account-wide token total')
+assert.equal(hydrated[0].windows[0].cost, 3.0, 'hydrated window restores account-wide cost')
+assert.equal(hydrated[0].windows[0].turns, 3, 'hydrated window restores account-wide turns')
 
 console.log('chatgpt sync & accuracy checks: ok')
