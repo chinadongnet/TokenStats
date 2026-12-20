@@ -487,11 +487,24 @@ function applyState(next) {
 export async function refreshChatgptUsage({ force = false, includeBreakdown = false } = {}) {
   if (inFlight) return inFlight
   const now = Date.now()
-  if (!force && now < retryAt) return state
-  if (!force && fetchedAt && now - fetchedAt < MIN_FETCH_INTERVAL_MS && state.ok) return state
+  const auth = loadAccessToken()
+  const curAccountHash = auth?.accountHash || null
+  const prevAccountHash = state.accountHash || null
+  const accountChanged = Boolean(state.ok) && curAccountHash !== prevAccountHash
+  if (!force && !accountChanged && now < retryAt) return state
+  if (!force && !accountChanged && fetchedAt && now - fetchedAt < MIN_FETCH_INTERVAL_MS && state.ok) return state
   inFlight = (async () => {
     const cached = await readChatgptCache()
-    const prevFresh = state.ok && state.fetchedAt && now - state.fetchedAt < PRESERVE_STATE_MAX_AGE_MS
+    // Only reuse prior in-memory live state when the authenticated account
+    // identity matches; after an account switch or sign-out, a failed fetch
+    // must never relabel the previous account's windows with the new identity.
+    const sameAccount =
+      Boolean(auth) &&
+      (curAccountHash && prevAccountHash
+        ? curAccountHash === prevAccountHash
+        : !curAccountHash && !prevAccountHash)
+    const prevFresh =
+      sameAccount && state.ok && state.fetchedAt && now - state.fetchedAt < PRESERVE_STATE_MAX_AGE_MS
     let usage = cached.usage || (prevFresh && state.windows?.length
       ? {
           planType: state.planType,
@@ -504,7 +517,6 @@ export async function refreshChatgptUsage({ force = false, includeBreakdown = fa
     let modelRange = cached.modelRange || (prevFresh ? state.modelRange : null)
     let scopes = hasScopeModels(cached.scopes) ? cached.scopes : (prevFresh ? state.scopes : emptyScopes())
     let source = cached.usage || cached.models.length ? 'cache' : (prevFresh ? state.source : null)
-    const auth = loadAccessToken()
     const nowDate = new Date()
     const today = ymd(nowDate)
     const utcToday = ymdUtc(nowDate)
@@ -512,7 +524,7 @@ export async function refreshChatgptUsage({ force = false, includeBreakdown = fa
     const startDate = shiftYmd(today, -(BREAKDOWN_DAYS - 1))
     const cacheFresh = cached.usageMtimeMs && now - cached.usageMtimeMs < MIN_FETCH_INTERVAL_MS
     const breakdownFresh = !includeBreakdown || cached.modelRange === today
-    if (auth && (force || !cacheFresh || !breakdownFresh)) {
+    if (auth && (force || accountChanged || !cacheFresh || !breakdownFresh)) {
       let anyLiveOk = false
       let anyError = null
       // Fetch wham/usage (lightweight real-time OpenAI 5h/weekly quota).
@@ -551,10 +563,13 @@ export async function refreshChatgptUsage({ force = false, includeBreakdown = fa
     }
     applyState({
       source,
-      fetchedAt: usage?.fetchedAt || cached.usageMtimeMs || (source === 'live' ? Date.now() : state.fetchedAt || 0),
-      planType: usage?.planType || state.planType || null,
-      accountHash: auth?.accountHash || state.accountHash || null,
-      authMode: auth?.authMode || state.authMode || null,
+      fetchedAt:
+        usage?.fetchedAt ||
+        cached.usageMtimeMs ||
+        (source === 'live' ? Date.now() : prevFresh ? state.fetchedAt || 0 : 0),
+      planType: usage?.planType || (prevFresh ? state.planType : null),
+      accountHash: curAccountHash || (prevFresh ? prevAccountHash : null),
+      authMode: auth?.authMode || (prevFresh ? state.authMode : null),
       windows: usage?.windows || [],
       models,
       scopes,

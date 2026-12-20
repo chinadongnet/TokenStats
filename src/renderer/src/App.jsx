@@ -571,6 +571,9 @@ export default function App() {
   // Cards only for CLIs with usage in this scope (a subscription with zero usage
   // in the range is hidden). Live-quota plans sort first, then by total.
   const hasLive = (c) => (planByCli.get(c)?.windows || []).some((w) => w.source === 'live')
+  const openLiveWindow = (plan) =>
+    (plan?.windows || []).find((w) => w.source === 'live' && w.open !== false && (!w.end || w.end > now)) || null
+  const hasOpenLive = (c) => Boolean(openLiveWindow(planByCli.get(c)))
   const chatgptScope = snap.chatgpt?.scopes?.[scope] || null
   const chatgptModels = chatgptScope ? chatgptScope.models || [] : snap.chatgpt?.models || []
   const chatgptRange = chatgptScope ? chatgptScope.range : snap.chatgpt?.modelRange
@@ -590,6 +593,10 @@ export default function App() {
   const hasExplicitChatgptPlan = Boolean(planByCli.get('chatgpt') && planByCli.get('chatgpt').id !== 'live:chatgpt')
   const cliOrder = ORDER.filter((c) => {
     if ((per[c]?.total || 0) > 0 || providerError.has(c)) return true
+    // Codex carries the shared live OpenAI (ChatGPT Plus / Codex) quota even
+    // before the first local Codex turn of the day (or on a device with no
+    // local Codex rollouts), so keep it visible whenever live quota is open.
+    if (c === 'codex' && hasOpenLive('codex')) return true
     // ChatGPT has no integer token counts; its live quota already feeds the
     // shared Codex / ChatGPT Plus card. Only render a standalone ChatGPT card
     // as a fallback when no Codex usage/plan exists (or the user explicitly
@@ -609,12 +616,14 @@ export default function App() {
   const totalTok = ORDER.reduce((a, c) => a + (per[c]?.total || 0), 0)
   const totalCost = ORDER.reduce((a, c) => a + (per[c]?.cost || 0), 0)
   const chatgptPlan = planByCli.get('chatgpt')
+  const codexPlan = planByCli.get('codex')
   const chatgptQuotaWindow =
-    (chatgptPlan?.windows || []).find((w) => w.source === 'live' && w.open !== false && (!w.end || w.end > now)) ||
+    openLiveWindow(chatgptPlan) ||
     (chatgptPlan?.windows || []).find((w) => w.source === 'live') ||
     chatgptPlan?.windows?.[0] ||
     null
-  const chatgptQuotaOnly = totalTok === 0 && !!chatgptQuotaWindow
+  const heroQuotaWindow = openLiveWindow(codexPlan) || chatgptQuotaWindow
+  const chatgptQuotaOnly = totalTok === 0 && !!heroQuotaWindow
 
   return (
     <div className="app">
@@ -735,7 +744,7 @@ export default function App() {
         <div className="sum">
           {chatgptQuotaOnly ? (
             <>
-              <b>{Math.round(chatgptQuotaWindow.remainingPercent)}%</b>
+              <b>{Math.round(heroQuotaWindow.remainingPercent)}%</b>
               <span className="u">{t('app.quotaLeftShort')}</span>
             </>
           ) : (
@@ -807,7 +816,15 @@ export default function App() {
                     </span>
                   )}
                   <span className="ptot">
-                    {c === 'chatgpt' && !(d.total > 0) ? (
+                    {(c === 'chatgpt' || c === 'codex') && !(d.total > 0) && live ? (() => {
+                      const qw = openLiveWindow(plan) || (c === 'chatgpt' ? chatgptQuotaWindow : null)
+                      return (
+                        <>
+                          <b>{qw ? `${Math.round(qw.remainingPercent)}%` : '—'}</b>
+                          <span className="pc">{t('app.quota')}</span>
+                        </>
+                      )
+                    })() : c === 'chatgpt' && !(d.total > 0) ? (
                       <>
                         <b>{chatgptQuotaWindow ? `${Math.round(chatgptQuotaWindow.remainingPercent)}%` : '—'}</b>
                         <span className="pc">{t('app.quota')}</span>

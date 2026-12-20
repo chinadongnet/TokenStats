@@ -309,14 +309,30 @@ try {
   assert.equal(breakdownCalls, 1)
   assert.equal(chatgptSnapshot().scopes.month.models.length > 0, true)
 
-  // Later total network outage must preserve previous good state instead of wiping it
+  // Later total network outage for the SAME account must preserve previous good state
   globalThis.fetch = async () => {
     throw new Error('offline')
   }
   await refreshChatgptUsage({ force: true })
-  assert.equal(chatgptSnapshot().ok, true, 'transient outage must preserve previous good state')
+  assert.equal(chatgptSnapshot().ok, true, 'transient outage for same account must preserve previous good state')
   assert.equal(chatgptResetWindows().length, 2)
   assert.equal(chatgptSnapshot().scopes.month.models.length > 0, true)
+
+  // Switching auth.json to a DIFFERENT account that fails (HTTP 401) must NOT
+  // preserve Account A's windows or relabel them under Account B's accountHash.
+  await fsp.writeFile(
+    authPath,
+    JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: { access_token: 'account-b-token', account_id: 'acct-other-99999' },
+    })
+  )
+  globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({}) })
+  await refreshChatgptUsage({ force: false })
+  assert.equal(chatgptSnapshot().ok, false, 'account switch + 401 must not preserve previous account state')
+  assert.equal(chatgptResetWindows().length, 0, 'account switch + 401 must clear previous account windows')
+  assert.equal(chatgptSnapshot().planType, null)
+  assert.equal(chatgptSnapshot().accountHash, hashChatgptAccount('acct-other-99999'))
 } finally {
   globalThis.fetch = origFetch
   await fsp.rm(tmp, { recursive: true, force: true })

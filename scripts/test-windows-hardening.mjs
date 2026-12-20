@@ -138,4 +138,60 @@ try {
   fs.rmSync(tmpDir2, { recursive: true, force: true })
 }
 
+// 8. Updater keeps abort timeout active through stalled body consumption
+const { checkForUpdate, downloadUpdate } = await import('../src/main/updater.js')
+const origUpdaterFetch = globalThis.fetch
+try {
+  let checkSignalAborted = false
+  globalThis.fetch = async (_url, init) => ({
+    status: 200,
+    headers: new Headers(),
+    text: () =>
+      new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          checkSignalAborted = true
+          const err = new Error('aborted')
+          err.name = 'AbortError'
+          reject(err)
+        })
+      }),
+  })
+  const checkRes = await checkForUpdate('0.2.58', { timeoutMs: 80 })
+  assert.equal(checkRes.error, 'request timed out', 'stalled checkForUpdate body must time out')
+  assert.equal(checkSignalAborted, true, 'abort signal must fire during stalled checkForUpdate body')
+
+  let dlSignalAborted = false
+  globalThis.fetch = async (_url, init) => ({
+    status: 200,
+    headers: new Headers({ 'content-length': '1024' }),
+    body: {
+      cancel: async () => {},
+      getReader: () => ({
+        cancel: async () => {},
+        read: () =>
+          new Promise((_, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              dlSignalAborted = true
+              const err = new Error('aborted')
+              err.name = 'AbortError'
+              reject(err)
+            })
+          }),
+      }),
+    },
+  })
+  await assert.rejects(
+    downloadUpdate(
+      { name: 'TokenStats-Setup-stalled.exe', url: 'https://example.invalid/stalled.exe', size: 1024 },
+      null,
+      { timeoutMs: 80 }
+    ),
+    /request timed out/,
+    'stalled downloadUpdate stream must time out'
+  )
+  assert.equal(dlSignalAborted, true, 'abort signal must fire during stalled downloadUpdate body')
+} finally {
+  globalThis.fetch = origUpdaterFetch
+}
+
 console.log('windows hardening checks: ok')
