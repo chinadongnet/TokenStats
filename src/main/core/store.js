@@ -12,6 +12,7 @@ import { antigravity } from './parsers/antigravity.js'
 import { cursor } from './parsers/cursor.js'
 import { costFor, pricingInfoFor } from './pricing.js'
 import { CLIS } from './paths.js'
+import { writeFileAtomic, writeFileAtomicSync } from './atomicWrite.js'
 
 const gzipAsync = promisify(zlib.gzip)
 const gunzipAsync = promisify(zlib.gunzip)
@@ -146,14 +147,10 @@ export class Store extends EventEmitter {
     this._cacheSaving = (async () => {
       try {
         const gz = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 1 })
-        await fsp.mkdir(path.dirname(this._cachePath), { recursive: true })
-        const tmpPath = `${this._cachePath}.${process.pid}.tmp`
-        await fsp.writeFile(tmpPath, gz)
-        try {
-          await fsp.rename(tmpPath, this._cachePath)
-        } catch {
-          await fsp.writeFile(this._cachePath, gz)
-          await fsp.unlink(tmpPath).catch(() => {})
+        const ok = await writeFileAtomic(this._cachePath, gz)
+        if (!ok) {
+          this._cacheDirty = true
+          return false
         }
         return true
       } catch {
@@ -176,14 +173,10 @@ export class Store extends EventEmitter {
     try {
       const payload = this._serializeCachePayload()
       const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'), { level: 1 })
-      fs.mkdirSync(path.dirname(this._cachePath), { recursive: true })
-      const tmpPath = `${this._cachePath}.${process.pid}.tmp`
-      fs.writeFileSync(tmpPath, gz)
-      try {
-        fs.renameSync(tmpPath, this._cachePath)
-      } catch {
-        fs.writeFileSync(this._cachePath, gz)
-        try { fs.unlinkSync(tmpPath) } catch {}
+      const ok = writeFileAtomicSync(this._cachePath, gz)
+      if (!ok) {
+        this._cacheDirty = true
+        return false
       }
       this._cacheDirty = false
       return true
@@ -874,8 +867,12 @@ export class Store extends EventEmitter {
         // runs every ~64s. Always stat new files, live-sidecar files, Codex
         // rollouts, and files modified within HOT_STAT_WINDOW_MS.
         const targets =
-          hotOnly && !forceSignature && !fullSignature && !parser.network && parser !== codex
+          hotOnly && !forceSignature && !fullSignature && !parser.network
             ? files.filter((file) => {
+                // Always stat active Codex .jsonl/.log files (open writers can
+                // append without moving mtime on Windows); compressed .zst
+                // archives follow the normal hot-window rule.
+                if (parser === codex && !file.endsWith('.zst')) return true
                 const entry = this.files.get(file)
                 if (!entry || entry.signature === undefined) return true
                 if (sidecarSuffixes.some((s) => existingSidecars?.has(file + s))) return true

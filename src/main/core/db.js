@@ -5,6 +5,8 @@ import { createRequire } from 'node:module'
 import { CONFIG_DIR } from './paths.js'
 import { costFor, pricingInfoFor } from './pricing.js'
 import { RESET_PERIODS, ANCHORED_PERIODS } from './subscriptions.js'
+import { decodeArchiveJson, encodeArchiveJson, isCompressedArchive } from './archiveCodec.js'
+import { writeFileAtomicSync } from './atomicWrite.js'
 
 const require = createRequire(import.meta.url)
 
@@ -332,11 +334,11 @@ export class UsageDb {
   _recoverAfterExportFailure() {
     try {
       if (this.db && this.db.db) {
-        this.db.exec('SELECT 1')
+        this.db.exec('SELECT 1 FROM usage_hourly LIMIT 1')
         return
       }
     } catch {
-      // handle is closed or poisoned after failed export()
+      // handle is closed, empty, or poisoned after failed export()
     }
     try {
       this._reopenFromDisk()
@@ -433,17 +435,35 @@ export class UsageDb {
       if (hasStaleRootRows) {
         this.db.run(`DELETE FROM usage_root_hourly WHERE cli NOT IN (${ARCHIVED_LOCAL_CLI_SQL}) AND root NOT LIKE 'alias:%'`)
       }
+      let migratedCursorGzip = false
+      if (!this.hasMigration('cursor-archive-gzip-v1')) {
+        const archiveRows = this.rows('SELECT user_id, records_json FROM cursor_usage_archive')
+        for (const r of archiveRows) {
+          if (!r?.records_json || isCompressedArchive(r.records_json)) continue
+          this.db.run(
+            'UPDATE cursor_usage_archive SET records_json = ? WHERE user_id = ?',
+            [encodeArchiveJson(r.records_json), r.user_id]
+          )
+          migratedCursorGzip = true
+        }
+        this.markMigration('cursor-archive-gzip-v1')
+      }
       const fl = this.rows('PRAGMA freelist_count')[0]?.freelist_count || 0
-      if (hasStaleRootRows || fl > 1000) {
+      if (hasStaleRootRows || migratedCursorGzip || fl > 1000) {
         this.db.run('VACUUM')
         this._lastCompactAt = Date.now()
         this.persist()
       }
-    } else if (!this.hasMigration('hourly-cloud-refresh-v1')) {
-      // Fresh DB: mark the legacy-interval migration as applied in-memory (no
-      // eager disk write) so custom <60m intervals configured on a new install
-      // are never overwritten to 60 on the next launch.
-      this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['hourly-cloud-refresh-v1'])
+    } else {
+      if (!this.hasMigration('hourly-cloud-refresh-v1')) {
+        // Fresh DB: mark the legacy-interval migration as applied in-memory (no
+        // eager disk write) so custom <60m intervals configured on a new install
+        // are never overwritten to 60 on the next launch.
+        this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['hourly-cloud-refresh-v1'])
+      }
+      if (!this.hasMigration('cursor-archive-gzip-v1')) {
+        this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['cursor-archive-gzip-v1'])
+      }
     }
     return this
   }
@@ -737,14 +757,12 @@ export class UsageDb {
     }
     // Zero-copy view over the exported Uint8Array instead of duplicating 43-76 MB.
     const data = Buffer.from(exported.buffer, exported.byteOffset, exported.byteLength)
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true })
-    const tmpPath = `${this.dbPath}.${process.pid}.tmp`
-    fs.writeFileSync(tmpPath, data)
-    try {
-      fs.renameSync(tmpPath, this.dbPath)
-    } catch {
-      fs.writeFileSync(this.dbPath, data)
-      try { fs.unlinkSync(tmpPath) } catch {}
+    const ok = writeFileAtomicSync(this.dbPath, data)
+    if (!ok) {
+      console.error(`usage db atomic write failed for ${this.dbPath}; retrying later`)
+      this._dirty = true
+      this.schedulePersist(10000)
+      return
     }
     this._dirty = false
   }
@@ -1121,7 +1139,7 @@ export class UsageDb {
       if (uid) {
         this._touchCursorArchiveUser(uid, false)
       }
-      const parsed = JSON.parse(row.records_json)
+      const parsed = JSON.parse(decodeArchiveJson(row.records_json))
       const out = uid ? parsed.map((r) => (r && r.userId === uid ? r : { ...r, userId: uid })) : parsed
       const backfillBeforeMs = Number(row.backfill_before_ms) || 0
       if (backfillBeforeMs > 0) {
@@ -1157,9 +1175,10 @@ export class UsageDb {
           )
     const nextJson = JSON.stringify(tagged)
     const existingRow = this.rows('SELECT records_json, backfill_before_ms FROM cursor_usage_archive WHERE user_id = ?', [userId])[0]
+    const existingJson = existingRow?.records_json ? decodeArchiveJson(existingRow.records_json) : null
     if (
       existingRow &&
-      existingRow.records_json === nextJson &&
+      existingJson === nextJson &&
       (Number(existingRow.backfill_before_ms) || 0) === resolvedBackfill
     ) {
       this._touchCursorArchiveUser(uid || userId, true)
@@ -1173,9 +1192,9 @@ export class UsageDb {
         .sort()
         .join('\n')
     let prevRecords = []
-    if (existingRow?.records_json) {
+    if (existingJson) {
       try {
-        prevRecords = JSON.parse(existingRow.records_json)
+        prevRecords = JSON.parse(existingJson)
       } catch {
         prevRecords = []
       }
@@ -1186,7 +1205,7 @@ export class UsageDb {
     this.db.run(
       `INSERT INTO cursor_usage_archive (user_id, records_json, updated_at, backfill_before_ms) VALUES (?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET records_json=excluded.records_json, updated_at=excluded.updated_at, backfill_before_ms=excluded.backfill_before_ms`,
-      [userId, nextJson, updatedAt, resolvedBackfill]
+      [userId, encodeArchiveJson(nextJson), updatedAt, resolvedBackfill]
     )
     if (nextHist !== prevHist) {
       this.getCloudSync()
@@ -1215,7 +1234,7 @@ export class UsageDb {
         const row = this.rows('SELECT records_json FROM cursor_usage_archive WHERE user_id = ?', [a.user_id])[0]
         let parsed = []
         try {
-          parsed = JSON.parse(row?.records_json || '[]')
+          parsed = JSON.parse(decodeArchiveJson(row?.records_json || '[]'))
         } catch {
           parsed = []
         }
@@ -2774,7 +2793,7 @@ export class UsageDb {
 
   // ---- queries for the report ---------------------------------------------
 
-  rows(sql, params = []) {
+  _rowsOnce(sql, params = []) {
     this._ensureOpen()
     let stmt = null
     try {
@@ -2789,6 +2808,31 @@ export class UsageDb {
       if (stmt) {
         try { stmt.free() } catch {}
       }
+    }
+  }
+
+  rows(sql, params = []) {
+    try {
+      return this._rowsOnce(sql, params)
+    } catch (err) {
+      if (!this._recovering && /no such table/i.test(err?.message || '')) {
+        this._recovering = true
+        try {
+          const check = this._rowsOnce(
+            "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name IN ('usage_hourly','cloud_sync')"
+          )[0]
+          if ((Number(check?.c) || 0) < 2) {
+            console.error('usage db missing core tables; reopening from disk and re-running schema:', err.message)
+            this._reopenFromDisk()
+            return this._rowsOnce(sql, params)
+          }
+        } catch (recoverErr) {
+          console.error('usage db table recovery failed:', recoverErr)
+        } finally {
+          this._recovering = false
+        }
+      }
+      throw err
     }
   }
 
