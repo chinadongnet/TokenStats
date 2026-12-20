@@ -139,7 +139,11 @@ export const codex = {
     const base = path.basename(file)
     if (base.startsWith('rollout-') && (base.endsWith('.jsonl') || base.endsWith('.jsonl.zst'))) return true
     if (!base.endsWith('.log')) return false
-    return file.replace(/\\/g, '/').includes('/com.openai.codex/')
+    const normFile = file.replace(/\\/g, '/')
+    return (
+      normFile.includes('/com.openai.codex/') ||
+      (/\/codex\/logs\//i.test(normFile) && base.startsWith('codex-desktop-'))
+    )
   },
 
   parseLine(line, state, file) {

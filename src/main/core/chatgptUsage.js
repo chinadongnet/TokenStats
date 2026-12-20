@@ -16,9 +16,14 @@ import zlib from 'node:zlib'
 // Tokens are never logged or written anywhere else.
 
 const home = os.homedir()
+// On macOS, SimpleCache (*_0 entries) can be decoded directly; Windows Codex
+// uses Chromium's Blockfile cache (data_0..3 + f_*), which is not parsed here
+// so Windows relies on the live backend API using ~/.codex/auth.json.
 const CACHE_DIR =
   process.env.AIMON_CHATGPT_CACHE ||
-  path.join(home, 'Library', 'Caches', 'Codex', 'Default', 'Cache', 'Cache_Data')
+  (process.platform === 'darwin'
+    ? path.join(home, 'Library', 'Caches', 'Codex', 'Default', 'Cache', 'Cache_Data')
+    : null)
 const AUTH_FILE = process.env.AIMON_CHATGPT_AUTH || path.join(home, '.codex', 'auth.json')
 const EOF_MAGIC = Buffer.from('d8410d97456ffaf4', 'hex')
 const USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
@@ -158,6 +163,7 @@ function decodeCacheFile(buf) {
 }
 
 async function readCacheEntries() {
+  if (!CACHE_DIR) return []
   let names = []
   try {
     names = await fsp.readdir(CACHE_DIR)
