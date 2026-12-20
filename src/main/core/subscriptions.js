@@ -884,6 +884,7 @@ function toLiveWindow(w, nowMs, rs = null) {
     usage = usageIn(rs, wStart, Math.min(end, nowMs))
   }
   const open = end == null || end > nowMs
+  const observedAt = Number.isFinite(w.observedAt) && w.observedAt > 0 ? w.observedAt : null
   return {
     period: w.label,
     source: 'live',
@@ -896,8 +897,290 @@ function toLiveWindow(w, nowMs, rs = null) {
     msToReset: end != null ? Math.max(0, end - nowMs) : null,
     usedPercent: w.usedPercent,
     remainingPercent: w.remainingPercent,
+    ...(observedAt != null ? { observedAt } : {}),
     ...usage,
   }
+}
+
+const SAME_CYCLE_TOLERANCE_MS = 10 * 60 * 1000
+const CLOCK_SKEW_TOLERANCE_MS = 60 * 1000
+
+function quotaPeriodKey(w) {
+  return String(w?.period || w?.label || '')
+}
+
+function quotaEndMs(w) {
+  const end = w?.end ?? w?.endMs ?? w?.resetsAt ?? null
+  return Number.isFinite(end) ? end : null
+}
+
+function quotaRemainingPct(w) {
+  const rem = w?.remainingPercent ?? w?.remainingPct
+  if (Number.isFinite(rem)) return rem
+  if (Number.isFinite(w?.usedPercent)) return Math.max(0, 100 - w.usedPercent)
+  return null
+}
+
+function quotaObservedAt(w, fallback = 0) {
+  if (Number.isFinite(w?.observedAt) && w.observedAt > 0) return w.observedAt
+  if (Number.isFinite(fallback) && fallback > 0) return fallback
+  return 0
+}
+
+function sameQuotaCycle(a, b) {
+  const endA = quotaEndMs(a)
+  const endB = quotaEndMs(b)
+  return endA != null && endB != null && Math.abs(endA - endB) <= SAME_CYCLE_TOLERANCE_MS
+}
+
+// Pick the fresher of two open live quota windows for the same period.
+// Only overrides when both sides carry an effective observation timestamp;
+// within clock-skew tolerance on the same reset cycle, lower remaining% wins
+// because quota is monotonically consumed inside one cycle.
+export function pickFresherQuotaWindow(a, b, { fallbackA = 0, fallbackB = 0, preferAOnTie = true } = {}) {
+  if (!a) return b || null
+  if (!b) return a
+  const obsA = quotaObservedAt(a, fallbackA)
+  const obsB = quotaObservedAt(b, fallbackB)
+  if (obsA > 0 && obsB > 0) {
+    if (Math.abs(obsA - obsB) <= CLOCK_SKEW_TOLERANCE_MS && sameQuotaCycle(a, b)) {
+      const remA = quotaRemainingPct(a)
+      const remB = quotaRemainingPct(b)
+      if (remA != null && remB != null && remA !== remB) {
+        return remB < remA ? b : a
+      }
+    }
+    if (obsB > obsA) return b
+    if (obsA > obsB) return a
+  }
+  return preferAOnTie ? a : b
+}
+
+export function mergeFresherLiveWindows(
+  windowsA,
+  windowsB,
+  { fallbackA = 0, fallbackB = 0, preferAOnTie = true, now = Date.now() } = {}
+) {
+  const isOpen = (w) => {
+    if (!w) return false
+    const end = quotaEndMs(w)
+    return end == null || end > now
+  }
+  const byPeriod = new Map()
+  const order = []
+  const put = (w, side) => {
+    if (!isOpen(w)) return
+    const key = quotaPeriodKey(w)
+    if (!key) return
+    const prev = byPeriod.get(key)
+    if (!prev) {
+      byPeriod.set(key, { w, side })
+      order.push(key)
+      return
+    }
+    const chosen =
+      side === 'b'
+        ? pickFresherQuotaWindow(prev.w, w, {
+            fallbackA: prev.side === 'a' ? fallbackA : fallbackB,
+            fallbackB,
+            preferAOnTie,
+          })
+        : pickFresherQuotaWindow(prev.w, w, {
+            fallbackA,
+            fallbackB: fallbackA,
+            preferAOnTie: true,
+          })
+    byPeriod.set(key, { w: chosen, side: chosen === w ? side : prev.side })
+  }
+  for (const w of windowsA || []) put(w, 'a')
+  for (const w of windowsB || []) put(w, 'b')
+  const merged = order.map((k) => byPeriod.get(k).w)
+  merged.sort((x, y) => (x.periodMs || (x.windowMinutes || 0) * 60000) - (y.periodMs || (y.windowMinutes || 0) * 60000))
+  return merged
+}
+
+// Reconcile local OpenAI account quota between ChatGPT (`wham/usage`) and
+// Codex (`rate_limits` in local rollouts). Both read the same Plus/Pro quota
+// bucket when Codex uses ChatGPT OAuth (`auth_mode === 'chatgpt'`), so the
+// fresher observation drives both cards and prevents stale rollout drift.
+export function reconcileOpenAiQuotaWindows(
+  chatgptWindows,
+  codexWindows,
+  { sharedAccount = false, now = Date.now() } = {}
+) {
+  const cg = (chatgptWindows || []).filter((w) => {
+    const end = quotaEndMs(w)
+    return end == null || end > now
+  })
+  const cx = (codexWindows || []).filter((w) => {
+    const end = quotaEndMs(w)
+    return end == null || end > now
+  })
+  const cyclesAlign =
+    cg.length > 0 &&
+    cx.length > 0 &&
+    cg.some((w1) => cx.some((w2) => quotaPeriodKey(w1) === quotaPeriodKey(w2) && sameQuotaCycle(w1, w2)))
+  if (!sharedAccount && !cyclesAlign) {
+    return { chatgpt: cg, codex: cx }
+  }
+  if (!cg.length && !cx.length) {
+    return { chatgpt: [], codex: [] }
+  }
+  const unified = mergeFresherLiveWindows(cg, cx, { preferAOnTie: true, now })
+  return {
+    chatgpt: cg.length > 0 || sharedAccount ? unified : [],
+    codex: cx.length > 0 || sharedAccount ? unified : [],
+  }
+}
+
+export function pickFresherChatgptSnapshot(a, b) {
+  const hasModels = (s) =>
+    Boolean(
+      (Array.isArray(s?.models) && s.models.length > 0) ||
+        Object.values(s?.scopes || {}).some((sc) => Array.isArray(sc?.models) && sc.models.length > 0)
+    )
+  const hasData = (s) => Boolean(s && s.ok && (hasModels(s) || s.currentModel || s.planType))
+  const aOk = hasData(a)
+  const bOk = hasData(b)
+  if (!aOk && bOk) return b
+  if (aOk && !bOk) return a
+  if (!aOk && !bOk) return a || b || null
+  const aModels = hasModels(a)
+  const bModels = hasModels(b)
+  if (!aModels && bModels) return b
+  if (aModels && !bModels) return a
+  const aAt = Number(a?.fetchedAt) || 0
+  const bAt = Number(b?.fetchedAt) || 0
+  if (bAt > aAt) return b
+  if (aAt > bAt) return a
+  const aHasScopes = Boolean(a?.scopes && Object.values(a.scopes).some((sc) => sc?.models?.length > 0))
+  const bHasScopes = Boolean(b?.scopes && Object.values(b.scopes).some((sc) => sc?.models?.length > 0))
+  if (!aHasScopes && bHasScopes) return b
+  return a
+}
+
+// Fold synthetic `live:chatgpt` quota entries into the shared `codex` entry
+// (e.g. a ChatGPT Plus subscription bound to `codex`) using observedAt
+// freshness, so legacy multi-device snapshots carrying `live:chatgpt` never
+// produce a duplicate ChatGPT card alongside Codex. Keeps `live:chatgpt` intact
+// only when no Codex entry exists or a user subscription explicitly binds
+// `chatgpt`.
+export function foldChatgptLiveIntoCodex(entries, { now = Date.now() } = {}) {
+  const list = Array.isArray(entries) ? entries : []
+  if (!list.length) return list
+  const clisOf = (e) =>
+    new Set(
+      (e?.bindings || [])
+        .map((b) => b?.cli)
+        .concat(e?.clis || [])
+        .filter(Boolean)
+    )
+  const isSyntheticChatgpt = (e) => {
+    if (!e || Number(e.monthlyUsd) > 0) return false
+    const clis = clisOf(e)
+    if (!clis.has('chatgpt') || clis.has('codex')) return false
+    return e.id === 'live:chatgpt' || e.live === true || (!e.id && clis.size === 1)
+  }
+  const hasExplicitChatgptSub = list.some((e) => !isSyntheticChatgpt(e) && clisOf(e).has('chatgpt'))
+  const codexIdx = list.findIndex((e) => clisOf(e).has('codex'))
+  if (hasExplicitChatgptSub || codexIdx < 0) return list
+
+  let codexEntry = list[codexIdx]
+  let folded = false
+  const out = []
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i]
+    if (isSyntheticChatgpt(e)) {
+      const incomingLive = (e.windows || []).filter((w) => w && w.source !== 'estimate')
+      if (incomingLive.length) {
+        const curLive = (codexEntry.windows || []).filter((w) => w && w.source !== 'estimate')
+        const mergedLive = mergeFresherLiveWindows(curLive, incomingLive, {
+          fallbackA: codexEntry._updatedAt || 0,
+          fallbackB: e._updatedAt || 0,
+          preferAOnTie: true,
+          now,
+        })
+        const livePeriods = new Set(mergedLive.map((w) => w.period || w.label))
+        const keptEst = (codexEntry.windows || []).filter(
+          (w) => w && w.source === 'estimate' && !livePeriods.has(w.period || w.label)
+        )
+        const windows = [...mergedLive, ...keptEst].sort(
+          (a, b) => (a.periodMs || (a.windowMinutes || 0) * 60000) - (b.periodMs || (b.windowMinutes || 0) * 60000)
+        )
+        codexEntry = {
+          ...codexEntry,
+          windows,
+          ...(mergedLive.length ? { source: 'live' } : {}),
+        }
+      }
+      folded = true
+      continue
+    }
+    out.push(e)
+  }
+  if (!folded) return list
+  const newCodexIdx = out.findIndex((e) => e === list[codexIdx])
+  if (newCodexIdx >= 0) out[newCodexIdx] = codexEntry
+  return out
+}
+
+// Recompute each live window's `tokens`, `cost`, and `turns` from the active
+// view's record index (`planRecordIndex`). When a remote device's fresher quota
+// observation wins in the account-wide view (or folds into Codex), this keeps
+// the winning quota percentage & reset span while restoring accurate usage
+// counters across all records in the selected view.
+export function hydrateResetWindowUsage(entries, index, nowMs = Date.now(), { onlyIfEmpty = false } = {}) {
+  if (!Array.isArray(entries) || !index) return entries || []
+  const recordsForEntry = (entry) => {
+    if (entry?.id && index.byPlan?.has(entry.id)) {
+      return index.byPlan.get(entry.id) || []
+    }
+    const clis = [
+      ...new Set(
+        (entry?.bindings || [])
+          .map((b) => b?.cli)
+          .concat(entry?.clis || [])
+          .filter(Boolean)
+      ),
+    ]
+    if (!clis.length) return []
+    if (clis.length === 1) return index.byCli?.get(clis[0]) || []
+    const merged = []
+    for (const c of clis) {
+      const arr = index.byCli?.get(c)
+      if (arr && arr.length) merged.push(...arr)
+    }
+    merged.sort((a, b) => a.ts - b.ts)
+    return merged
+  }
+  return entries.map((e) => {
+    if (!e || !Array.isArray(e.windows) || !e.windows.length) return e
+    const rs = recordsForEntry(e)
+    const windows = e.windows.map((w) => {
+      if (!w || w.source !== 'live') return w
+      if (onlyIfEmpty && ((Number(w.tokens) || 0) > 0 || (Number(w.cost) || 0) > 0)) return w
+      const end = w.end ?? w.endMs ?? null
+      const periodMs = Number(w.periodMs) || 0
+      const start = Number.isFinite(w.start)
+        ? w.start
+        : Number.isFinite(w.startMs)
+          ? w.startMs
+          : Number.isFinite(end) && periodMs > 0
+            ? end - periodMs
+            : null
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return w
+      const usage = usageIn(rs, start, Math.min(end, nowMs))
+      return {
+        ...w,
+        start,
+        end,
+        endMs: end,
+        msToReset: Math.max(0, end - nowMs),
+        ...usage,
+      }
+    })
+    return { ...e, windows }
+  })
 }
 
 function cursorApiRenewal(windows, nowMs) {
@@ -952,7 +1235,11 @@ export function mergeLiveLimits(entries, liveByCli = {}, nowMs = Date.now(), lab
         ...(cursorBound ? { renewal: null } : {}),
       }
     }
-    const byPeriod = new Map(live.map((w) => [w.label, w]))
+    const byPeriod = new Map()
+    for (const w of live) {
+      const prev = byPeriod.get(w.label)
+      byPeriod.set(w.label, prev ? pickFresherQuotaWindow(prev, w, { preferAOnTie: true }) : w)
+    }
     const windows = (e.windows || []).map((w) =>
       byPeriod.has(w.period) ? toLiveWindow(byPeriod.get(w.period), nowMs, rs) : { ...w, source: 'estimate' }
     )

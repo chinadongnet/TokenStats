@@ -15,7 +15,7 @@
 // copy and relaunches the app by itself — the caller just has to quit first, or
 // NSIS will fail to replace a locked TokenStats.exe.
 
-import https from 'node:https'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -27,6 +27,8 @@ export const RELEASES_URL = `https://github.com/${UPDATE_REPO}/releases`
 const API_LATEST = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 // GitHub rejects API requests without one.
 const UA = 'TokenStats-Updater'
+const REQUEST_TIMEOUT_MS = Number(process.env.AIMON_UPDATE_TIMEOUT_MS) || 20000
+const DOWNLOAD_TIMEOUT_MS = Number(process.env.AIMON_UPDATE_DOWNLOAD_TIMEOUT_MS) || 10 * 60 * 1000
 
 // ---- version compare --------------------------------------------------------
 
@@ -51,45 +53,69 @@ export function compareVersions(a, b) {
 
 // ---- http -------------------------------------------------------------------
 
-// GitHub's API and its asset downloads both redirect (api → objects.github…), so
-// every request here follows them.
-function get(url, { headers = {}, redirects = 5 } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { 'User-Agent': UA, ...headers } }, (res) => {
-      const { statusCode, headers: h } = res
-      if (statusCode >= 300 && statusCode < 400 && h.location) {
-        res.resume()
-        if (redirects <= 0) return reject(new Error('too many redirects'))
-        return resolve(get(new URL(h.location, url).toString(), { headers, redirects: redirects - 1 }))
+// Uses global fetch so Electron's main process can route requests through
+// Chromium's network stack (Windows system proxy & OS certificate store) while
+// headless scripts still use Node's fetch. Keeps the abort timer active across
+// both the initial fetch() AND full response body consumption (`consume`), so a
+// server/proxy that sends headers and stalls mid-body still times out cleanly.
+async function withFetchTimeout(url, { headers = {}, timeoutMs = REQUEST_TIMEOUT_MS } = {}, consume) {
+  const ctrl = new AbortController()
+  let timer = null
+  let timedOut = false
+  let response = null
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      const err = new Error('request timed out')
+      ctrl.abort(err)
+      if (response?.body && !response.body.locked && typeof response.body.cancel === 'function') {
+        try {
+          Promise.resolve(response.body.cancel()).catch(() => {})
+        } catch {}
       }
-      resolve(res)
-    })
-    req.on('error', reject)
-    req.setTimeout(20000, () => req.destroy(new Error('request timed out')))
+      reject(err)
+    }, timeoutMs)
   })
+  const work = (async () => {
+    try {
+      response = await fetch(url, {
+        redirect: 'follow',
+        headers: { 'User-Agent': UA, ...headers },
+        signal: ctrl.signal,
+      })
+      return await consume(response, ctrl.signal)
+    } catch (err) {
+      if (timedOut || err?.name === 'AbortError' || ctrl.signal.aborted) {
+        throw new Error('request timed out')
+      }
+      throw err
+    }
+  })()
+  work.catch(() => {})
+  try {
+    return await Promise.race([work, timeoutPromise])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
-function getJson(url) {
-  return get(url, { headers: { Accept: 'application/vnd.github+json' } }).then(
-    (res) =>
-      new Promise((resolve, reject) => {
-        let body = ''
-        res.setEncoding('utf8')
-        res.on('data', (c) => (body += c))
-        res.on('end', () => {
-          if (res.statusCode === 404) return reject(new Error('no published release yet'))
-          if (res.statusCode !== 200) {
-            // 403 here is almost always the unauthenticated 60/hour rate limit.
-            return reject(new Error(`GitHub returned ${res.statusCode}`))
-          }
-          try {
-            resolve(JSON.parse(body))
-          } catch {
-            reject(new Error('malformed response from GitHub'))
-          }
-        })
-        res.on('error', reject)
-      }),
+async function getJson(url, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  return withFetchTimeout(
+    url,
+    { headers: { Accept: 'application/vnd.github+json' }, timeoutMs },
+    async (res) => {
+      const body = await res.text()
+      if (res.status === 404) throw new Error('no published release yet')
+      if (res.status !== 200) {
+        // 403 here is almost always the unauthenticated 60/hour rate limit.
+        throw new Error(`GitHub returned ${res.status}`)
+      }
+      try {
+        return JSON.parse(body)
+      } catch {
+        throw new Error('malformed response from GitHub')
+      }
+    }
   )
 }
 
@@ -112,9 +138,9 @@ function pickAsset(assets, version) {
 // { hasUpdate, current, latest, name, notes, publishedAt, htmlUrl, asset } — or
 // { error } when GitHub couldn't be reached. Never throws: the Settings UI shows
 // the message inline rather than the window blowing up on a flaky network.
-export async function checkForUpdate(currentVersion) {
+export async function checkForUpdate(currentVersion, opts = {}) {
   try {
-    const rel = await getJson(API_LATEST)
+    const rel = await getJson(API_LATEST, opts)
     const latest = String(rel.tag_name || rel.name || '').replace(/^v/, '')
     if (!latest) return { error: 'release has no version tag', current: currentVersion }
     const asset = pickAsset(rel.assets, latest)
@@ -128,7 +154,14 @@ export async function checkForUpdate(currentVersion) {
       htmlUrl: rel.html_url || RELEASES_URL,
       // No .exe attached (source-only release): the UI falls back to "open the
       // release page" instead of offering a one-click install.
-      asset: asset ? { name: asset.name, url: asset.browser_download_url, size: asset.size } : null,
+      asset: asset
+        ? {
+            name: asset.name,
+            url: asset.browser_download_url,
+            size: asset.size,
+            digest: asset.digest || null,
+          }
+        : null,
     }
   } catch (e) {
     return { error: e.message || String(e), current: currentVersion, htmlUrl: RELEASES_URL }
@@ -139,44 +172,99 @@ export async function checkForUpdate(currentVersion) {
 
 const downloadDir = () => path.join(os.tmpdir(), 'tokenstats-update')
 
+function cleanupOldDownloads(dir, keepName) {
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry === keepName) continue
+      try {
+        fs.rmSync(path.join(dir, entry), { force: true, recursive: true })
+      } catch {
+        // ignore locked/in-use files
+      }
+    }
+  } catch {
+    // dir may not exist yet
+  }
+}
+
 // Downloads `asset` to a temp dir, calling onProgress({received, total, pct}).
-// Returns the local path. A partial file is removed so a retry can't run a
-// truncated installer.
-export async function downloadUpdate(asset, onProgress) {
+// Verifies Content-Length and SHA-256 digest when provided by GitHub.
+// Returns the local path. A partial or mismatched file is removed so a retry
+// can't run a truncated or tampered installer.
+export async function downloadUpdate(asset, onProgress, { timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}) {
   if (!asset || !asset.url) throw new Error('this release has no installer attached')
   const dir = downloadDir()
   fs.mkdirSync(dir, { recursive: true })
-  const dest = path.join(dir, path.basename(asset.name))
+  const baseName = path.basename(asset.name)
+  const dest = path.join(dir, baseName)
   const tmp = `${dest}.part`
+  cleanupOldDownloads(dir, baseName)
 
-  const res = await get(asset.url)
-  if (res.statusCode !== 200) {
-    res.resume()
-    throw new Error(`download failed (HTTP ${res.statusCode})`)
-  }
-  const total = Number(res.headers['content-length']) || asset.size || 0
+  let out = null
+  let reader = null
+  try {
+    await withFetchTimeout(asset.url, { timeoutMs }, async (res, signal) => {
+      if (res.status !== 200) {
+        try { await res.body?.cancel() } catch {}
+        throw new Error(`download failed (HTTP ${res.status})`)
+      }
+      const total = Number(res.headers.get('content-length')) || asset.size || 0
+      const hash = crypto.createHash('sha256')
+      out = fs.createWriteStream(tmp)
+      let received = 0
+      let lastPct = -1
 
-  await new Promise((resolve, reject) => {
-    const out = fs.createWriteStream(tmp)
-    let received = 0
-    let lastPct = -1
-    res.on('data', (chunk) => {
-      received += chunk.length
-      const pct = total ? Math.floor((received / total) * 100) : 0
-      // Throttled to whole percents — an 85 MB installer is ~1400 chunks.
-      if (onProgress && pct !== lastPct) {
-        lastPct = pct
-        onProgress({ received, total, pct })
+      reader = res.body?.getReader()
+      if (!reader) throw new Error('download stream unavailable')
+      let writeErr = null
+      out.on('error', (err) => { writeErr = err })
+      while (true) {
+        if (signal.aborted) throw new Error('request timed out')
+        const { done, value } = await reader.read()
+        if (done) break
+        if (signal.aborted) throw new Error('request timed out')
+        if (writeErr) throw writeErr
+        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+        hash.update(buf)
+        received += buf.length
+        if (!out.write(buf)) {
+          await new Promise((resolve, reject) => {
+            const onDrain = () => { out.off('error', onErr); resolve() }
+            const onErr = (err) => { out.off('drain', onDrain); reject(err) }
+            out.once('drain', onDrain)
+            out.once('error', onErr)
+          })
+        }
+        const pct = total ? Math.floor((received / total) * 100) : 0
+        // Throttled to whole percents — an 85 MB installer is ~1400 chunks.
+        if (onProgress && pct !== lastPct) {
+          lastPct = pct
+          onProgress({ received, total, pct })
+        }
+      }
+      await new Promise((resolve, reject) => {
+        out.once('finish', resolve)
+        out.once('error', reject)
+        out.end()
+      })
+      if (writeErr) throw writeErr
+      if (total > 0 && received !== total) {
+        throw new Error('incomplete download')
+      }
+      if (typeof asset.digest === 'string' && asset.digest.startsWith('sha256:')) {
+        const expected = asset.digest.slice('sha256:'.length).trim().toLowerCase()
+        const actual = hash.digest('hex').toLowerCase()
+        if (expected && actual !== expected) {
+          throw new Error('checksum mismatch')
+        }
       }
     })
-    res.on('error', reject)
-    out.on('error', reject)
-    out.on('finish', resolve)
-    res.pipe(out)
-  }).catch((e) => {
+  } catch (e) {
+    try { await reader?.cancel?.() } catch {}
+    try { out?.destroy() } catch {}
     try { fs.rmSync(tmp, { force: true }) } catch {}
     throw e
-  })
+  }
 
   fs.rmSync(dest, { force: true })
   fs.renameSync(tmp, dest)

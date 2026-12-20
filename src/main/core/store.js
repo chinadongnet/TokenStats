@@ -12,6 +12,7 @@ import { antigravity } from './parsers/antigravity.js'
 import { cursor } from './parsers/cursor.js'
 import { costFor, pricingInfoFor } from './pricing.js'
 import { CLIS } from './paths.js'
+import { writeFileAtomic, writeFileAtomicSync } from './atomicWrite.js'
 
 const gzipAsync = promisify(zlib.gzip)
 const gunzipAsync = promisify(zlib.gunzip)
@@ -33,7 +34,9 @@ const COLD_FULL_SIG_WINDOW_MS = 24 * 3600 * 1000
 const LARGE_WATCH_BYTES = 4 * 1024 * 1024
 const LARGE_WATCH_COOLDOWN_MS = 5000
 const SCAN_CONCURRENCY = 8
-const PARSE_CACHE_VERSION = 1
+// Bump when a parser starts ignoring records that older caches still hold
+// (Codex ambient suggestion lines, including ignored turn keys in file state).
+const PARSE_CACHE_VERSION = 3
 
 // In-memory index of every parsed file:
 //   path -> { parser, size, mtimeMs, state, records[] }
@@ -146,14 +149,10 @@ export class Store extends EventEmitter {
     this._cacheSaving = (async () => {
       try {
         const gz = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 1 })
-        await fsp.mkdir(path.dirname(this._cachePath), { recursive: true })
-        const tmpPath = `${this._cachePath}.${process.pid}.tmp`
-        await fsp.writeFile(tmpPath, gz)
-        try {
-          await fsp.rename(tmpPath, this._cachePath)
-        } catch {
-          await fsp.writeFile(this._cachePath, gz)
-          await fsp.unlink(tmpPath).catch(() => {})
+        const ok = await writeFileAtomic(this._cachePath, gz)
+        if (!ok) {
+          this._cacheDirty = true
+          return false
         }
         return true
       } catch {
@@ -176,14 +175,10 @@ export class Store extends EventEmitter {
     try {
       const payload = this._serializeCachePayload()
       const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'), { level: 1 })
-      fs.mkdirSync(path.dirname(this._cachePath), { recursive: true })
-      const tmpPath = `${this._cachePath}.${process.pid}.tmp`
-      fs.writeFileSync(tmpPath, gz)
-      try {
-        fs.renameSync(tmpPath, this._cachePath)
-      } catch {
-        fs.writeFileSync(this._cachePath, gz)
-        try { fs.unlinkSync(tmpPath) } catch {}
+      const ok = writeFileAtomicSync(this._cachePath, gz)
+      if (!ok) {
+        this._cacheDirty = true
+        return false
       }
       this._cacheDirty = false
       return true
@@ -806,10 +801,12 @@ export class Store extends EventEmitter {
     await Promise.all(
       this.pollers.map(async (p) => {
         try {
-          const records = await (force && p.forceRefresh ? p.forceRefresh() : p.poll({ slackMs }))
           const key = `poller:${p.cli}`
           const prev = this.files.get(key)
-          if (!prev || prev.records !== records) changed = true
+          const prevStatus = prev?.parser?.lastError?.status ?? null
+          const records = await (force && p.forceRefresh ? p.forceRefresh() : p.poll({ slackMs }))
+          const nextStatus = p.lastError?.status ?? null
+          if (!prev || prev.records !== records || prevStatus !== nextStatus) changed = true
           this.files.set(key, { parser: p, size: 0, mtimeMs: Date.now(), state: {}, records })
         } catch (err) {
           console.warn(`poller ${p.cli} failed:`, err?.message || err)
@@ -872,8 +869,12 @@ export class Store extends EventEmitter {
         // runs every ~64s. Always stat new files, live-sidecar files, Codex
         // rollouts, and files modified within HOT_STAT_WINDOW_MS.
         const targets =
-          hotOnly && !forceSignature && !fullSignature && !parser.network && parser !== codex
+          hotOnly && !forceSignature && !fullSignature && !parser.network
             ? files.filter((file) => {
+                // Always stat active Codex .jsonl/.log files (open writers can
+                // append without moving mtime on Windows); compressed .zst
+                // archives follow the normal hot-window rule.
+                if (parser === codex && !file.endsWith('.zst')) return true
                 const entry = this.files.get(file)
                 if (!entry || entry.signature === undefined) return true
                 if (sidecarSuffixes.some((s) => existingSidecars?.has(file + s))) return true
@@ -1029,12 +1030,23 @@ export class Store extends EventEmitter {
       }
       const liveDedupKeys = new Set()
       const liveSessionKeys = new Set()
+      const ignoredTurnKeys = new Set()
       for (const r of out) {
         if (r.cli !== cli) continue
         if (r.dedupKey) liveDedupKeys.add(r.dedupKey)
         if (r.sessionId && r.sessionId !== 'archived') {
           liveSessionKeys.add(`session:${cli}:${r.sessionId}`)
         }
+      }
+      // Turns the current parser saw on disk and chose not to count (Codex
+      // ambient suggestions) must not come back from usage_root_hourly parts.
+      // Deleted-file history still restores: those source lines are gone, so
+      // their keys are absent from ignoredTurnKeys.
+      for (const entry of this.files.values()) {
+        if (entry.parser?.cli !== cli) continue
+        const keys = entry.state?.ignoredTurnKeys
+        if (!Array.isArray(keys)) continue
+        for (const k of keys) if (k) ignoredTurnKeys.add(k)
       }
       const seenPartKeys = new Set(liveDedupKeys)
       for (const r of rows) {
@@ -1053,6 +1065,7 @@ export class Store extends EventEmitter {
                 return true
               }
               if (seenPartKeys.has(key)) return false
+              if (ignoredTurnKeys.has(key)) return false
               seenPartKeys.add(key)
               return true
             })
@@ -1211,7 +1224,7 @@ export class Store extends EventEmitter {
     const pollerStamp = this.pollers
       .map((p) => {
         const lc = p.liveCandidate?.()
-        return `${p.cli}|${p.meta?.label || ''}|${p.meta?.color || ''}|${lc?.ts || 0}|${lc?.model || ''}`
+        return `${p.cli}|${p.meta?.label || ''}|${p.meta?.color || ''}|${lc?.ts || 0}|${lc?.model || ''}|${p.lastError?.status || 0}`
       })
       .join('\n')
     if (
@@ -1383,7 +1396,13 @@ export class Store extends EventEmitter {
         : null,
       // Active LiteLLM providers, for the renderer to merge onto its 5 fixed
       // built-in CLI entries so each shows up as its own labeled/colored row.
-      providers: this.pollers.map((p) => ({ id: p.cli, label: p.meta.label, color: p.meta.color })),
+      providers: this.pollers.map((p) => ({
+        id: p.cli,
+        label: p.meta.label,
+        color: p.meta.color,
+        ...(p.archived ? { archived: true } : {}),
+        ...(p.lastError?.status ? { error: { status: p.lastError.status } } : {}),
+      })),
     }
     this._snapshotMemo = {
       tzKey,

@@ -49,13 +49,23 @@ const AGY_LOCAL_ROOTS =
       ? [AGY_DESKTOP_ROOT]
       : [AGY_CLI_ROOT, AGY_DESKTOP_ROOT]
 
-// Codex desktop (macOS) writes ambient/ephemeral generations only to its
-// log files, not to ~/.codex/sessions. AIMON_CODEX_LOG_ROOT="" disables it.
+// Codex desktop writes ambient/ephemeral generations only to its log files,
+// not to ~/.codex/sessions. AIMON_CODEX_LOG_ROOT="" disables it.
 function codexDesktopLogRoot() {
   if (process.env.AIMON_CODEX_LOG_ROOT === '') return null
   if (process.env.AIMON_CODEX_LOG_ROOT) return process.env.AIMON_CODEX_LOG_ROOT
   if (process.platform === 'darwin') {
     return path.join(home, 'Library', 'Logs', 'com.openai.codex')
+  }
+  if (process.platform === 'win32') {
+    try {
+      const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+      const packagesDir = path.join(localAppData, 'Packages')
+      const pkg = fs.readdirSync(packagesDir).find((name) => /^OpenAI\.Codex_/i.test(name))
+      if (pkg) return path.join(packagesDir, pkg, 'LocalCache', 'Local', 'Codex', 'Logs')
+    } catch {
+      // MSIX package not installed or inaccessible
+    }
   }
   return null
 }
@@ -210,8 +220,12 @@ export const CLI_ROOTS = {
 // alongside these 5 without any code change per provider.
 export const CLI_META = {
   claude: { label: 'Claude Code', color: '#d97757', root: PRIMARY.claude },
-  chatgpt: { label: 'ChatGPT', color: '#10a37f', root: path.join(home, 'Library', 'Caches', 'Codex') },
-  codex: { label: 'Codex', color: '#0f8f6f', root: PRIMARY.codex },
+  chatgpt: {
+    label: 'ChatGPT',
+    color: '#10a37f',
+    root: process.platform === 'darwin' ? path.join(home, 'Library', 'Caches', 'Codex') : path.join(home, '.codex'),
+  },
+  codex: { label: 'Codex', color: '#10a37f', root: PRIMARY.codex },
   gemini: { label: 'Gemini', color: '#4285f4', root: PRIMARY.gemini },
   agy: { label: 'Antigravity', color: '#a142f4', root: PRIMARY.agy },
   cursor: { label: 'Cursor', color: '#6366f1', root: PRIMARY.cursor },

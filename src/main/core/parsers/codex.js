@@ -4,9 +4,10 @@ import { CLI_ROOTS } from '../paths.js'
 // Codex CLI writes append-only JSONL "rollout" files at:
 //   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl
 // Newer builds compress those rollouts to rollout-*.jsonl.zst and leave no
-// plain .jsonl behind. Codex desktop on macOS also records ambient
-// generations only in ~/Library/Logs/com.openai.codex as
+// plain .jsonl behind. Codex desktop on macOS also records some generations
+// only in ~/Library/Logs/com.openai.codex as
 // `ephemeral_generation_token_usage` lines, with no rollout file at all.
+// Ambient suggestion features are ignored: they are not Codex conversations.
 // Token usage arrives as `event_msg` records of type `token_count`. The
 // payload carries a cumulative `total_token_usage` and a per-turn
 // `last_token_usage`.
@@ -49,7 +50,7 @@ function windowLabel(min) {
   return `${min}m`
 }
 
-function normalizeWindow(w) {
+function normalizeWindow(w, observedAt = null) {
   if (!w || typeof w.used_percent !== 'number') return null
   const used = Math.max(0, Math.min(100, w.used_percent))
   return {
@@ -58,6 +59,7 @@ function normalizeWindow(w) {
     usedPercent: used,
     remainingPercent: Math.max(0, 100 - used),
     resetsAt: typeof w.resets_at === 'number' ? w.resets_at * 1000 : null, // s -> ms
+    ...(Number.isFinite(observedAt) && observedAt > 0 ? { observedAt } : {}),
   }
 }
 
@@ -75,9 +77,10 @@ function normalizeWindow(w) {
 export function codexResetWindows() {
   const rl = latestLimits?.rate_limits
   if (!rl || typeof rl !== 'object') return []
+  const observedAt = Number.isFinite(Number(latestLimits?.ts)) ? Number(latestLimits.ts) : null
   const byWindow = new Map()
   for (const w of Object.values(rl)) {
-    const win = normalizeWindow(w)
+    const win = normalizeWindow(w, observedAt)
     // Same window reported under two keys: keep the first (they agree).
     if (win && !byWindow.has(win.windowMinutes)) byWindow.set(win.windowMinutes, win)
   }
@@ -101,9 +104,15 @@ function wordField(line, name) {
   return m ? m[1] : ''
 }
 
+function rememberIgnoredTurn(state, key) {
+  if (!state || typeof state !== 'object' || !key) return
+  if (!Array.isArray(state.ignoredTurnKeys)) state.ignoredTurnKeys = []
+  if (!state.ignoredTurnKeys.includes(key)) state.ignoredTurnKeys.push(key)
+}
+
 // One desktop log line is one generation. totalTokens already includes
 // cached input; reasoningOutputTokens is a subset of outputTokens.
-function parseEphemeralLine(line) {
+function parseEphemeralLine(line, state) {
   const tm = line.match(/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/)
   const ts = tm ? Date.parse(tm[1]) : NaN
   if (!Number.isFinite(ts)) return null
@@ -115,6 +124,14 @@ function parseEphemeralLine(line) {
   if (total === 0 && inputTokens === 0 && output === 0) return null
   const model = wordField(line, 'model') || 'codex'
   const feature = wordField(line, 'feature') || 'ephemeral'
+  const key = codexTurnKey(ts, model, total)
+  // Ambient suggestions spend tokens, but they are not a Codex coding turn.
+  // Remember the turn key so archived hourly history cannot revive it while
+  // the desktop log that produced it is still on disk.
+  if (feature === 'ambient_suggestions' || feature.startsWith('ambient_')) {
+    rememberIgnoredTurn(state, key)
+    return null
+  }
   return {
     cli: 'codex',
     ts,
@@ -127,7 +144,7 @@ function parseEphemeralLine(line) {
     cacheCreate: 0,
     reasoning,
     total,
-    dedupKey: codexTurnKey(ts, model, total),
+    dedupKey: key,
   }
 }
 
@@ -139,11 +156,15 @@ export const codex = {
     const base = path.basename(file)
     if (base.startsWith('rollout-') && (base.endsWith('.jsonl') || base.endsWith('.jsonl.zst'))) return true
     if (!base.endsWith('.log')) return false
-    return file.replace(/\\/g, '/').includes('/com.openai.codex/')
+    const normFile = file.replace(/\\/g, '/')
+    return (
+      normFile.includes('/com.openai.codex/') ||
+      (/\/codex\/logs\//i.test(normFile) && base.startsWith('codex-desktop-'))
+    )
   },
 
   parseLine(line, state, file) {
-    if (line.includes('ephemeral_generation_token_usage')) return parseEphemeralLine(line)
+    if (line.includes('ephemeral_generation_token_usage')) return parseEphemeralLine(line, state)
     // Skip tool outputs / user messages without running JSON.parse.
     if (
       !line.includes('"token_count"') &&

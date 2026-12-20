@@ -10,12 +10,12 @@ import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFo
 const FIXED_CLI = {
   claude: { label: 'Claude Code', color: '#d97757' },
   chatgpt: { label: 'ChatGPT', color: '#10a37f' },
-  codex: { label: 'Codex', color: '#0f8f6f' },
+  codex: { label: 'Codex', color: '#10a37f' },
   gemini: { label: 'Gemini', color: '#4285f4' },
   agy: { label: 'Antigravity', color: '#a142f4' },
   cursor: { label: 'Cursor', color: '#6366f1' },
 }
-const FIXED_ORDER = ['claude', 'chatgpt', 'codex', 'gemini', 'agy', 'cursor']
+const FIXED_ORDER = ['claude', 'codex', 'gemini', 'agy', 'cursor']
 // The hourly SQLite table can carry a `cli` for a provider deleted since it
 // was ingested — never let a lookup render `undefined`.
 const FALLBACK_META = (id) => ({ label: id?.startsWith?.('litellm:') ? t('common.deletedProvider') : id, color: '#5b6172' })
