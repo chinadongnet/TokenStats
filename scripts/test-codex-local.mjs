@@ -84,4 +84,38 @@ const models = [...new Set(records.map((r) => r.model))].sort()
 assert.deepEqual(models, ['gpt-6-luna', 'gpt-test'])
 const keys = records.map((r) => r.dedupKey)
 assert.equal(new Set(keys).size, keys.length)
+
+// Archived ambient hours must not return after the parser skipped those lines.
+const ambientTs = Date.parse('2026-12-01T04:00:00.000Z')
+store.seedHistory('codex', [
+  {
+    hour: Date.parse('2026-12-01T04:00:00.000Z'),
+    cli: 'codex',
+    root: process.env.AIMON_CODEX_LOG_ROOT,
+    model: 'gpt-6-luna',
+    input: 18092,
+    output: 194,
+    cacheRead: 43500,
+    cacheCreate: 0,
+    reasoning: 0,
+    total: 61786,
+    turns: 1,
+    parts: [
+      {
+        dedupKey: `codex|turn|${ambientTs}|gpt-6-luna|61786`,
+        input: 18092,
+        output: 194,
+        cacheRead: 43500,
+        cacheCreate: 0,
+        reasoning: 0,
+        total: 61786,
+        turns: 1,
+      },
+    ],
+  },
+])
+const afterHistory = store.dedupedRecords().filter((r) => r.cli === 'codex')
+const afterTotal = afterHistory.reduce((s, r) => s + r.total, 0)
+assert.equal(afterHistory.length, 3, `ambient history revived turns: ${afterHistory.length}`)
+assert.equal(afterTotal, 330, `ambient history revived tokens: ${afterTotal}`)
 console.log('codex local dedup ok', records.length, 'turns', total, 'tokens')

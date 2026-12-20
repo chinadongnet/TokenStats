@@ -102,9 +102,15 @@ function wordField(line, name) {
   return m ? m[1] : ''
 }
 
+function rememberIgnoredTurn(state, key) {
+  if (!state || typeof state !== 'object' || !key) return
+  if (!Array.isArray(state.ignoredTurnKeys)) state.ignoredTurnKeys = []
+  if (!state.ignoredTurnKeys.includes(key)) state.ignoredTurnKeys.push(key)
+}
+
 // One desktop log line is one generation. totalTokens already includes
 // cached input; reasoningOutputTokens is a subset of outputTokens.
-function parseEphemeralLine(line) {
+function parseEphemeralLine(line, state) {
   const tm = line.match(/^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/)
   const ts = tm ? Date.parse(tm[1]) : NaN
   if (!Number.isFinite(ts)) return null
@@ -116,8 +122,14 @@ function parseEphemeralLine(line) {
   if (total === 0 && inputTokens === 0 && output === 0) return null
   const model = wordField(line, 'model') || 'codex'
   const feature = wordField(line, 'feature') || 'ephemeral'
+  const key = codexTurnKey(ts, model, total)
   // Ambient suggestions spend tokens, but they are not a Codex coding turn.
-  if (feature === 'ambient_suggestions' || feature.startsWith('ambient_')) return null
+  // Remember the turn key so archived hourly history cannot revive it while
+  // the desktop log that produced it is still on disk.
+  if (feature === 'ambient_suggestions' || feature.startsWith('ambient_')) {
+    rememberIgnoredTurn(state, key)
+    return null
+  }
   return {
     cli: 'codex',
     ts,
@@ -130,7 +142,7 @@ function parseEphemeralLine(line) {
     cacheCreate: 0,
     reasoning,
     total,
-    dedupKey: codexTurnKey(ts, model, total),
+    dedupKey: key,
   }
 }
 
@@ -146,7 +158,7 @@ export const codex = {
   },
 
   parseLine(line, state, file) {
-    if (line.includes('ephemeral_generation_token_usage')) return parseEphemeralLine(line)
+    if (line.includes('ephemeral_generation_token_usage')) return parseEphemeralLine(line, state)
     // Skip tool outputs / user messages without running JSON.parse.
     if (
       !line.includes('"token_count"') &&

@@ -448,6 +448,33 @@ export class UsageDb {
     return this
   }
 
+  // Current-device cloud rows that sit inside a local CLI's hourly span but
+  // are missing from usage_hourly. Used so a later no-op ingest still repairs
+  // the MacBook/device view after a stale account sync.
+  _currentDeviceCloudStale() {
+    const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
+    if (!curDev?.id) return false
+    const localRows = this.rows('SELECT hour, cli, model FROM usage_hourly')
+    const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
+    const earliestLocalHour = new Map()
+    for (const r of localRows) {
+      if (!ARCHIVED_LOCAL_CLI_SET.has(r.cli)) continue
+      const prev = earliestLocalHour.get(r.cli)
+      if (prev === undefined || r.hour < prev) earliestLocalHour.set(r.cli, r.hour)
+    }
+    for (const er of this.rows(
+      'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+      [curDev.id]
+    )) {
+      if (!ARCHIVED_LOCAL_CLI_SET.has(er.cli)) continue
+      const earliest = earliestLocalHour.get(er.cli)
+      if (earliest !== undefined && er.hour >= earliest && !localKeySet.has(`${er.hour}|${er.cli}|${er.model}`)) {
+        return true
+      }
+    }
+    return false
+  }
+
   // Rebuild the hourly table from the full record set, then persist to disk
   // (or defer the disk write when { persist: false } is passed on the hot loop).
   ingest(records, { persist = true } = {}) {
@@ -458,7 +485,8 @@ export class UsageDb {
       this._lastIngestedRecords &&
       this._lastIngestedRecords.length === records.length &&
       this._lastIngestMutationSeq === this._mutationSeq &&
-      this._lastIngestTzKey === tzKey
+      this._lastIngestTzKey === tzKey &&
+      !this._currentDeviceCloudStale()
     ) {
       if (persist && this._dirty) this.flushPersist()
       return this._lastIngestBucketCount || 0
@@ -619,10 +647,31 @@ export class UsageDb {
       .map((rb) => `${rb.hour}|${rb.cli}|${rb.root}|${rb.model}|${rb.total}|${rb.turns}|${rb.parts.length}`)
       .join('\n')
     const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
+    let staleCurCloud = false
+    if (curDev?.id) {
+      const earliestLocalHour = new Map()
+      for (const b of buckets.values()) {
+        if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
+        const prev = earliestLocalHour.get(b.cli)
+        if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
+      }
+      for (const er of this.rows(
+        'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+        [curDev.id]
+      )) {
+        if (!ARCHIVED_LOCAL_CLI_SET.has(er.cli)) continue
+        const earliest = earliestLocalHour.get(er.cli)
+        if (earliest !== undefined && er.hour >= earliest && !buckets.has(`${er.hour}|${er.cli}|${er.model}`)) {
+          staleCurCloud = true
+          break
+        }
+      }
+    }
     if (
       !bucketsChanged &&
       !historicalChanged &&
       !cursorArchiveTouched &&
+      !staleCurCloud &&
       this._lastIngestMutationSeq === this._mutationSeq &&
       this._lastRootBucketsSig === rootBucketsSig &&
       this._lastIngestCurDevId === (curDev?.id || null)
@@ -665,13 +714,33 @@ export class UsageDb {
           'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
           [curDev.id]
         )
+        const earliestLocalHour = new Map()
+        for (const b of buckets.values()) {
+          if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
+          const prev = earliestLocalHour.get(b.cli)
+          if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
+        }
         const delStmt = this.db.prepare(
           'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
         )
         try {
           for (const er of existingCurRows) {
             const fullKey = `${er.hour}|${er.cli}|${er.model}`
-            if (er.cli.startsWith('litellm:') || prevLocalMap.has(fullKey) || buckets.has(fullKey)) {
+            const earliest = earliestLocalHour.get(er.cli)
+            // Current-device cloud rows inside the local CLI's live span must
+            // follow local hourly totals. Older cloud-only backfill stays.
+            const staleLocalCloud =
+              ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
+              earliest !== undefined &&
+              !buckets.has(fullKey) &&
+              er.hour >= earliest
+            if (
+              er.cli.startsWith('litellm:') ||
+              prevLocalMap.has(fullKey) ||
+              buckets.has(fullKey) ||
+              this._locallyRemovedKeys?.has(fullKey) ||
+              staleLocalCloud
+            ) {
               delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
             }
           }
@@ -1584,6 +1653,12 @@ export class UsageDb {
             'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM usage_hourly'
           )
           const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
+          const earliestLocalHour = new Map()
+          for (const r of localRows) {
+            if (!ARCHIVED_LOCAL_CLI_SET.has(r.cli)) continue
+            const prev = earliestLocalHour.get(r.cli)
+            if (prev === undefined || r.hour < prev) earliestLocalHour.set(r.cli, r.hour)
+          }
           const existingCurRows = this.rows(
             'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
             [curDev.id]
@@ -1605,9 +1680,16 @@ export class UsageDb {
             for (const er of existingCurRows) {
               const fullKey = `${er.hour}|${er.cli}|${er.model}`
               const isLite = er.cli.startsWith('litellm:')
+              const earliest = earliestLocalHour.get(er.cli)
+              const staleLocalCloud =
+                ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
+                earliest !== undefined &&
+                !localKeySet.has(fullKey) &&
+                er.hour >= earliest
               const shouldDrop =
                 localKeySet.has(fullKey) ||
                 this._locallyRemovedKeys?.has(fullKey) ||
+                staleLocalCloud ||
                 (isLite &&
                   (localRows.length > 0 ||
                     opts?.authoritativeLocal ||
