@@ -7,6 +7,7 @@ import { UsageDb } from '../src/main/core/db.js'
 import { supportsAgyUsageSubcommand } from '../src/main/core/agyLimits.js'
 import { codex } from '../src/main/core/parsers/codex.js'
 import { encodePng, encodeIco } from '../src/main/iconBitmap.js'
+import { createLitellmPoller } from '../src/main/core/parsers/litellm.js'
 
 // 1. archiveCodec round-trip
 const sample = JSON.stringify([
@@ -73,5 +74,68 @@ const icoSizes = [16, 24, 32, 48, 64, 128, 256]
 const ico = encodeIco(icoSizes, [217, 119, 87])
 assert.deepEqual([...ico.subarray(0, 4)], [0x00, 0x00, 0x01, 0x00])
 assert.equal(ico.readUInt16LE(4), icoSizes.length)
+
+// 7. LiteLLM archive-only mode keeps history without fetching and preserves flag across edits
+const origFetch = globalThis.fetch
+let fetchCalls = 0
+globalThis.fetch = async () => {
+  fetchCalls += 1
+  throw new Error('archived poller must not call fetch')
+}
+try {
+  const archivedPoller = createLitellmPoller({
+    id: 'p-arch',
+    name: 'Expired LiteLLM',
+    baseUrl: 'https://llm.example.invalid',
+    apiKey: 'expired-key',
+    color: '#f59e0b',
+    syncMinutes: 60,
+    archived: true,
+    loadArchive: () => [{
+      dedupKey: 'litellm:p-arch:2026-09-12:openai/mimo-v2.5:h',
+      day: '2026-09-12',
+      ts: Date.parse('2026-09-12T12:00:00Z'),
+      model: 'openai/mimo-v2.5',
+      keyHash: 'h',
+      keyAlias: null,
+      input: 4,
+      output: 6,
+      cacheRead: 0,
+      cacheCreate: 0,
+      total: 10,
+      cost: 0.1,
+      turns: 1,
+    }],
+  })
+  const rows = await archivedPoller.forceRefresh()
+  assert.equal(fetchCalls, 0, 'archived poller must not hit the network')
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].total, 10)
+  assert.equal(archivedPoller.lastError, null)
+} finally {
+  globalThis.fetch = origFetch
+}
+
+const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenstats-arch-'))
+try {
+  const dbArch = await new UsageDb({ dbPath: path.join(tmpDir2, 'usage.sqlite') }).open()
+  const saved = dbArch.upsertLitellmProvider({
+    name: 'P',
+    baseUrl: 'https://p.example',
+    apiKey: 'k',
+    archived: true,
+  })
+  assert.equal(saved.archived, true)
+  dbArch.upsertLitellmProvider({
+    id: saved.id,
+    name: 'P2',
+    baseUrl: 'https://p.example',
+    apiKey: 'k2',
+  })
+  assert.equal(dbArch.getLitellmProvider(saved.id).archived, true, 'omitting archived must preserve existing value')
+  dbArch.close()
+} finally {
+  fs.rmSync(tmpDir2, { recursive: true, force: true })
+}
 
 console.log('windows hardening checks: ok')

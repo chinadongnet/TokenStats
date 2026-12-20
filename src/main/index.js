@@ -844,6 +844,7 @@ function refreshLitellmPollers() {
         apiKey: p.apiKey,
         color: p.color,
         syncMinutes: p.syncMinutes,
+        archived: p.archived,
         getModelSettings: () => db.getModelSettingsMap(p.id),
         // Local archive of the raw daily buckets — the proxy's admin API only
         // serves 35 days, so without this a provider's older usage would drop

@@ -249,6 +249,11 @@ export default function Settings() {
     await load()
   }
 
+  async function toggleArchived(p) {
+    await window.api.litellmSaveProvider({ ...p, archived: !p.archived })
+    await load()
+  }
+
   async function testConnection() {
     const baseUrl = draft.baseUrl.trim().replace(/\/+$/, '')
     const apiKey = draft.apiKey.trim()
@@ -659,16 +664,18 @@ export default function Settings() {
                 <div className="provider-title">
                   <span className="dot" style={{ background: p.color }} />
                   {p.name}
+                  {p.archived && <span className="muted small"> {t('set.archivedTag')}</span>}
                   {!p.enabled && <span className="muted small"> {t('set.disabled')}</span>}
                 </div>
                 <div className="rep-actions">
                   <button className="btn" onClick={() => toggleExpanded(p)}>{expanded === p.id ? t('set.hideModels') : t('set.modelsBtn')}</button>
+                  <button className="btn" onClick={() => toggleArchived(p)}>{p.archived ? t('set.unarchive') : t('set.archive')}</button>
                   <button className="btn" onClick={() => toggleEnabled(p)}>{p.enabled ? t('set.disable') : t('set.enable')}</button>
                   <button className="btn" onClick={() => startEdit(p)}>{t('common.edit')}</button>
                   <button className="btn danger" onClick={() => deleteProvider(p)}>{t('common.delete')}</button>
                 </div>
               </div>
-              <div className="provider-meta">{t('set.syncsEvery', { url: p.baseUrl, min: p.syncMinutes })}</div>
+              <div className="provider-meta">{p.archived ? t('set.archivedMeta') : t('set.syncsEvery', { url: p.baseUrl, min: p.syncMinutes })}</div>
 
               {expanded === p.id && (
                 <ModelList

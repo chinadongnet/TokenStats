@@ -229,6 +229,7 @@ function applyModelSettings(records, modelSettings) {
 // tick just because a settings map lookup happened to run again.
 export function createLitellmPoller({
   id, name, baseUrl, apiKey, color, syncMinutes, getModelSettings,
+  archived = false,
   // Archive hooks (index.js wires them to db.js). Optional so the poller still
   // works without persistence — the headless test scripts don't build any.
   loadArchive, saveArchive,
@@ -261,6 +262,10 @@ export function createLitellmPoller({
   function reapply() {
     cache.applied = applyModelSettings(cache.raw, getModelSettings ? getModelSettings() : null)
     return cache.applied
+  }
+
+  if (archived) {
+    reapply()
   }
 
   async function refreshRaw() {
@@ -313,6 +318,7 @@ export function createLitellmPoller({
   }
 
   async function poll({ slackMs = 0 } = {}) {
+    if (archived) return cache.applied
     if (inFlight) {
       await inFlight
       return cache.applied
@@ -322,6 +328,7 @@ export function createLitellmPoller({
   }
 
   async function forceRefresh() {
+    if (archived) return cache.applied
     if (inFlight) {
       await inFlight
       return cache.applied
@@ -359,6 +366,7 @@ export function createLitellmPoller({
     cli: `litellm:${id}`,
     providerId: id,
     enabled: true,
+    archived: !!archived,
     poll,
     forceRefresh,
     reapplySettings,

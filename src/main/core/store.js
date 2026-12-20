@@ -1386,6 +1386,7 @@ export class Store extends EventEmitter {
         id: p.cli,
         label: p.meta.label,
         color: p.meta.color,
+        ...(p.archived ? { archived: true } : {}),
         ...(p.lastError?.status ? { error: { status: p.lastError.status } } : {}),
       })),
     }

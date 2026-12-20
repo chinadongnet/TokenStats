@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS litellm_providers (
   color        TEXT    NOT NULL DEFAULT '#f59e0b',
   sync_minutes INTEGER NOT NULL DEFAULT 60,
   enabled      INTEGER NOT NULL DEFAULT 1,
+  archived     INTEGER NOT NULL DEFAULT 0,
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
@@ -200,6 +201,8 @@ function migrateSchema(db) {
   const cursorArchiveCols = columns('cursor_usage_archive')
   if (!cursorArchiveCols.has('updated_at')) db.run('ALTER TABLE cursor_usage_archive ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
   if (!cursorArchiveCols.has('backfill_before_ms')) db.run('ALTER TABLE cursor_usage_archive ADD COLUMN backfill_before_ms INTEGER NOT NULL DEFAULT 0')
+  const lp = columns('litellm_providers')
+  if (!lp.has('archived')) db.run('ALTER TABLE litellm_providers ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
   if (!subs.has('reset_periods')) {
     db.run('ALTER TABLE subscriptions ADD COLUMN reset_periods TEXT')
     // Quota windows were briefly a single-select `reset_period` column before
@@ -781,7 +784,7 @@ export class UsageDb {
   // id absent -> insert a new provider (deterministic id from baseUrl so
   // configuring the same LiteLLM proxy on multiple devices shares the same
   // cross-device CLI identity); id present -> update in place.
-  upsertLitellmProvider({ id, name, baseUrl, apiKey, color, syncMinutes, enabled }) {
+  upsertLitellmProvider({ id, name, baseUrl, apiKey, color, syncMinutes, enabled, archived }) {
     const now = Date.now()
     const existing = id ? this.getLitellmProvider(id) : null
     let resolvedId = existing ? id : id || null
@@ -797,19 +800,20 @@ export class UsageDb {
       color: color || '#f59e0b',
       syncMinutes: Number(syncMinutes) > 0 ? Number(syncMinutes) : 60,
       enabled: enabled !== false ? 1 : 0,
+      archived: archived === undefined ? (existing?.archived ? 1 : 0) : (archived ? 1 : 0),
     }
     if (existing) {
       this.db.run(
-        'UPDATE litellm_providers SET name=?, base_url=?, api_key=?, color=?, sync_minutes=?, enabled=?, updated_at=? WHERE id=?',
-        [row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, now, row.id]
+        'UPDATE litellm_providers SET name=?, base_url=?, api_key=?, color=?, sync_minutes=?, enabled=?, archived=?, updated_at=? WHERE id=?',
+        [row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, row.archived, now, row.id]
       )
       if (existing.enabled && !row.enabled) {
         this.queueCloudPruneCli('litellm:' + row.id, { persist: false })
       }
     } else {
       this.db.run(
-        'INSERT INTO litellm_providers (id,name,base_url,api_key,color,sync_minutes,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
-        [row.id, row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, now, now]
+        'INSERT INTO litellm_providers (id,name,base_url,api_key,color,sync_minutes,enabled,archived,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+        [row.id, row.name, row.baseUrl, row.apiKey, row.color, row.syncMinutes, row.enabled, row.archived, now, now]
       )
     }
     this.persist()
@@ -3004,6 +3008,7 @@ function mapProviderRow(r) {
     color: r.color,
     syncMinutes: r.sync_minutes,
     enabled: !!r.enabled,
+    archived: !!r.archived,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   }
