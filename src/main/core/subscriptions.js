@@ -1078,7 +1078,8 @@ export function foldChatgptLiveIntoCodex(entries, { now = Date.now() } = {}) {
   const isSyntheticChatgpt = (e) => {
     if (!e || Number(e.monthlyUsd) > 0) return false
     const clis = clisOf(e)
-    return (e.id === 'live:chatgpt' || clis.size === 1) && clis.has('chatgpt') && !clis.has('codex')
+    if (!clis.has('chatgpt') || clis.has('codex')) return false
+    return e.id === 'live:chatgpt' || e.live === true || (!e.id && clis.size === 1)
   }
   const hasExplicitChatgptSub = list.some((e) => !isSyntheticChatgpt(e) && clisOf(e).has('chatgpt'))
   const codexIdx = list.findIndex((e) => clisOf(e).has('codex'))

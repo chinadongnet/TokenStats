@@ -263,6 +263,14 @@ const chatgptOnly = foldChatgptLiveIntoCodex([
 assert.equal(chatgptOnly.length, 1)
 assert.equal(chatgptOnly[0].id, 'live:chatgpt')
 
+// Explicit zero-cost user subscription bound to chatgpt must NOT be misclassified as synthetic
+const explicitZeroSub = foldChatgptLiveIntoCodex([
+  { id: 'sub-codex', name: 'Codex Plan', monthlyUsd: 20, bindings: [{ cli: 'codex' }], windows: [] },
+  { id: 'sub-free-cg', name: 'ChatGPT Free', monthlyUsd: 0, bindings: [{ cli: 'chatgpt' }], windows: liveChatgpt },
+], { now })
+assert.equal(explicitZeroSub.length, 2, 'explicit $0 chatgpt subscription must be preserved alongside codex')
+assert.equal(explicitZeroSub.some((e) => e.id === 'sub-free-cg'), true)
+
 const miniOverview = db.cloudOverview('dev-mini', now + 20000)
 assert.equal(miniOverview.chatgpt, null, 'remote device without chatgpt status must not inherit another device')
 
