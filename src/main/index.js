@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, ipcMain, shell, screen, dialog, clipboard } from 'electron'
+import { app, BrowserWindow, Tray, Menu, ipcMain, shell, screen, dialog, clipboard, net } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -129,6 +129,8 @@ const tray_t = (key, params) => {
 // focus, and without this the popup's hide-on-blur would close it mid-export.
 let popupExporting = false
 
+const wantsQuit = process.argv.includes('--quit')
+
 // Single instance — a tray app should never run twice.
 if (!app.requestSingleInstanceLock()) {
   // Dev and the installed build share userData (%APPDATA%\tokenstats), so they
@@ -136,12 +138,39 @@ if (!app.requestSingleInstanceLock()) {
   // and the OLD window pops up instead. Quit TokenStats from the tray first.
   console.error(`[tokenstats] another instance holds the lock (${app.getPath('userData')}) — exiting.`)
   app.quit()
+} else if (wantsQuit) {
+  app.isQuitting = true
+  app.quit()
 } else {
-  app.on('second-instance', () => showWindow())
+  app.on('second-instance', (_e, argv) => {
+    if (Array.isArray(argv) && argv.includes('--quit')) {
+      app.isQuitting = true
+      app.quit()
+      return
+    }
+    showWindow()
+  })
   app.whenReady().then(init)
 }
 
+// Route main-process fetch() through Chromium's network stack so Windows
+// system proxies (WinINET/PAC) and OS root certificates apply automatically.
+// Core modules keep using globalThis.fetch without importing electron.
+function installSystemNetworkFetch() {
+  if (typeof net?.fetch !== 'function') return
+  const nodeFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    try {
+      return await net.fetch(String(input), init)
+    } catch (err) {
+      if (err?.name === 'AbortError' || init?.signal?.aborted) throw err
+      return nodeFetch(input, init)
+    }
+  }
+}
+
 async function init() {
+  installSystemNetworkFetch()
   app.setAppUserModelId('com.tokenstats.app')
   // Tray-only app: no Dock icon on macOS. The packaged .app also sets
   // LSUIElement (package.json build.mac.extendInfo), but dev runs from out/
@@ -337,6 +366,16 @@ function registerIpcHandlers() {
   // It brings the new version back up only because launchInstaller passes
   // --force-run (runAfterFinish is suppressed by /S) — see updater.js.
   ipcMain.handle('update:install', () => {
+    try {
+      store?.saveCacheSync()
+    } catch (err) {
+      logMainError('update.install.saveCacheSync', err)
+    }
+    try {
+      db?.flushPersist()
+    } catch (err) {
+      logMainError('update.install.flushPersist', err)
+    }
     try {
       launchInstaller(pendingInstaller)
     } catch (err) {
@@ -1405,7 +1444,15 @@ function sizeWindow() {
     ? screen.getDisplayMatching(tb)
     : screen.getDisplayMatching(win.getBounds())
   const maxH = Math.max(240, display.workArea.height - 8)
-  win.setContentSize(POPUP_W, Math.min(POPUP_H, maxH))
+  const h = Math.min(POPUP_H, maxH)
+  if (process.platform === 'win32') {
+    // Non-resizable windows ignore setContentSize on Windows; toggle briefly.
+    win.setResizable(true)
+    win.setContentSize(POPUP_W, h)
+    win.setResizable(false)
+  } else {
+    win.setContentSize(POPUP_W, h)
+  }
 }
 
 // Anchor the popup to the tray / bottom-right work area.
@@ -1428,7 +1475,7 @@ app.on('window-all-closed', () => {
   // Tray app: keep running even with no windows.
 })
 
-app.on('before-quit', async () => {
+app.on('before-quit', () => {
   app.isQuitting = true
   if (ingestTimer) {
     clearTimeout(ingestTimer)
@@ -1448,7 +1495,7 @@ app.on('before-quit', async () => {
   } catch (err) {
     logMainError('before-quit.flushPersist', err)
   }
-  if (store) await store.stop()
+  store?.stop().catch(() => {})
 })
 
 function compact(n) {
