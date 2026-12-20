@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import initSqlJs from 'sql.js'
 import { CLI_ROOTS, CONFIG_DIR, loadCursorSession } from '../paths.js'
 import { withSqliteBtreeReader } from '../sqliteBtree.js'
+import { decodeArchiveJson } from '../archiveCodec.js'
 
 // Cursor's IDE keeps a local chat/composer db (state.vscdb, table cursorDiskKV)
 // but — verified 2026-07 by raw-scanning the whole db + WAL for token fields —
@@ -244,21 +245,25 @@ function cellText(value) {
   return ''
 }
 
+let dpapiKeyCache = null // { statePath, encryptedKey, key }
+
 // Cursor's os_crypt key is DPAPI-wrapped in Local State. The cell value is
 // base64(v10 || 12-byte nonce || ciphertext || 16-byte GCM tag). Decrypt in
 // memory only; never log the key, blob, or plaintext.
 function dpapiUnprotect(blob) {
-  const script = `
-$ErrorActionPreference = 'Stop'
-$b64 = [Console]::In.ReadToEnd().Trim()
-$bytes = [Convert]::FromBase64String($b64)
-Add-Type -AssemblyName System.Security
-$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Console]::Out.Write([Convert]::ToBase64String($plain))
-`
-  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const b64 = blob.toString('base64')
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$b64 = '${b64}'`,
+    '$bytes = [Convert]::FromBase64String($b64)',
+    'Add-Type -AssemblyName System.Security',
+    '$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+    '[Console]::Out.Write([Convert]::ToBase64String($plain))',
+    'exit 0',
+    '',
+  ].join('\r\n')
   return new Promise((resolve, reject) => {
-    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { windowsHide: true })
+    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '-'], { windowsHide: true })
     const out = []
     let settled = false
     const finish = (fn, value) => {
@@ -296,7 +301,7 @@ $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, 
         finish(reject, err)
       }
     })
-    ps.stdin.write(blob.toString('base64'))
+    ps.stdin.write(script)
     ps.stdin.end()
   })
 }
@@ -313,14 +318,38 @@ function decryptV10(blob, key) {
 
 async function decryptSafeStorageToken(stored, file) {
   if (process.platform !== 'win32' || !stored.startsWith(SAFE_STORAGE_PREFIX)) return null
-  let aesKey = null
   try {
     const packed = Buffer.from(stored.slice(SAFE_STORAGE_PREFIX.length), 'base64')
-    const state = JSON.parse(fs.readFileSync(findCursorLocalStatePath(file), 'utf8'))
-    const wrapped = Buffer.from(state?.os_crypt?.encrypted_key || '', 'base64')
+    const statePath = findCursorLocalStatePath(file)
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    const encryptedKey = state?.os_crypt?.encrypted_key || ''
+    const wrapped = Buffer.from(encryptedKey, 'base64')
     if (wrapped.subarray(0, 5).toString('utf8') !== 'DPAPI') return null
-    aesKey = await dpapiUnprotect(wrapped.subarray(5))
-    const plain = decryptV10(packed, aesKey)
+
+    const loadKey = async () => {
+      const key = await dpapiUnprotect(wrapped.subarray(5))
+      dpapiKeyCache = { statePath, encryptedKey, key }
+      return key
+    }
+
+    const usedCache = Boolean(
+      dpapiKeyCache &&
+      dpapiKeyCache.statePath === statePath &&
+      dpapiKeyCache.encryptedKey === encryptedKey &&
+      dpapiKeyCache.key?.length === 32
+    )
+    let aesKey = usedCache ? dpapiKeyCache.key : await loadKey()
+    let plain = null
+    try {
+      plain = decryptV10(packed, aesKey)
+    } catch {
+      plain = null
+    }
+    if (!plain && usedCache) {
+      dpapiKeyCache = null
+      aesKey = await loadKey()
+      plain = decryptV10(packed, aesKey)
+    }
     if (!plain) return null
     const trimmed = plain.trim()
     if (trimmed.startsWith('eyJ')) return normalizeJwt(trimmed)
@@ -339,8 +368,6 @@ async function decryptSafeStorageToken(stored, file) {
     return null
   } catch {
     return null
-  } finally {
-    aesKey?.fill?.(0)
   }
 }
 
@@ -661,7 +688,7 @@ async function loadDefaultArchive(userId) {
     try {
       const res = db.exec('SELECT records_json FROM cursor_usage_archive WHERE user_id = ?', [userId])
       const json = res[0]?.values?.[0]?.[0]
-      return json ? JSON.parse(json) : []
+      return json ? JSON.parse(decodeArchiveJson(json)) : []
     } finally {
       db.close()
     }
