@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
-import fs from 'node:fs'
+import { needsShell, resolveBin } from './binResolve.js'
 
 // Claude Code keeps its subscription plan-quota (5-hour + weekly rolling
 // windows) server-side; the local jsonl logs only have per-request tokens, not
@@ -58,18 +58,10 @@ let gen = 0 // guards an abandoned run from clobbering a newer one's result
 function findClaudeBin() {
   const home = os.homedir()
   const win = process.platform === 'win32'
-  const candidates = [
+  return resolveBin('claude', [
     process.env.AIMON_CLAUDE_BIN,
     path.join(home, '.local', 'bin', win ? 'claude.exe' : 'claude'),
-  ].filter(Boolean)
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c)) return c
-    } catch {
-      // ignore and fall through to the PATH lookup
-    }
-  }
-  return win ? 'claude.exe' : 'claude' // last resort: resolve via PATH
+  ])
 }
 
 const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 }
@@ -143,10 +135,18 @@ function runUsage() {
       resolve(v)
     }
     try {
+      const bin = findClaudeBin()
+      const useShell = needsShell(bin)
       child = execFile(
-        findClaudeBin(),
+        useShell ? `"${bin}"` : bin,
         RUN_ARGS,
-        { timeout: RUN_TIMEOUT_MS, windowsHide: true, cwd: os.tmpdir(), maxBuffer: 1 << 20 },
+        {
+          timeout: RUN_TIMEOUT_MS,
+          windowsHide: true,
+          cwd: os.tmpdir(),
+          maxBuffer: 1 << 20,
+          ...(useShell ? { shell: true } : {}),
+        },
         (err, stdout) => finish(err && !stdout ? null : parseClaudeUsage(stdout))
       )
       // A child that exits early makes this write EPIPE, and an unhandled
