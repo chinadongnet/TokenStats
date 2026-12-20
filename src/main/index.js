@@ -21,6 +21,7 @@ import {
   mergeFresherLiveWindows,
   reconcileOpenAiQuotaWindows,
   pickFresherChatgptSnapshot,
+  foldChatgptLiveIntoCodex,
   planRecordIndex,
 } from './core/subscriptions.js'
 import { migrateLegacyLitellmConfig } from './core/migrateLitellm.js'
@@ -244,7 +245,7 @@ async function init() {
   watchAgyMirror() // pick up quota-only refreshes (agy rewrites the mirror without any new usage)
   refreshLitellmPollers() // populate store.pollers before the initial scan/poll
   await store.start()
-  await refreshChatgptUsage({ force: true }).catch((err) => {
+  await refreshChatgptUsage({ force: true, includeBreakdown: false }).catch((err) => {
     console.warn('ChatGPT usage refresh failed:', err?.message || err)
   })
   ingestNow({ persist: true }) // first full ingest after the initial local scan
@@ -626,14 +627,22 @@ function refreshAgyLimits(force = false) {
 
 // Live per-CLI quota windows, shared by the popup's subs:resets handler and
 // the cloud-sync status snapshot so both always show identical numbers.
+// OpenAI's wham/usage quota feeds Codex / ChatGPT Plus directly; a standalone
+// `chatgpt` live entry is only emitted when an active subscription explicitly
+// binds `chatgpt` or when the account has no Codex usage/subscription at all.
 function buildLiveByCli() {
   const cgState = chatgptUsageState()
   const sharedOpenAi = cgState.source === 'live' || cgState.authMode === 'chatgpt'
   const { chatgpt, codex } = reconcileOpenAiQuotaWindows(chatgptResetWindows(), codexResetWindows(), {
     sharedAccount: sharedOpenAi,
   })
+  const subs = db ? db.listSubscriptions() : []
+  const explicitChatgptSub = subs.some((s) => s.active && (s.bindings || []).some((b) => b?.cli === 'chatgpt'))
+  const hasCodexSub = subs.some((s) => s.active && (s.bindings || []).some((b) => b?.cli === 'codex'))
+  const hasCodexLocal = Boolean(store?.dedupedRecords?.().some((r) => r.cli === 'codex'))
+  const hasCodexContext = hasCodexSub || hasCodexLocal || codexResetWindows().length > 0
   return {
-    chatgpt,
+    chatgpt: explicitChatgptSub || !hasCodexContext ? chatgpt : [],
     codex,
     claude: claudeResetWindows(),
     cursor: cursorResetWindows(),
@@ -744,7 +753,7 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
       const agyTask = refreshAgyLimits(true)
       const prevChatgptFetchedAt = chatgptSnapshot().fetchedAt || 0
       let syncedInitial = false
-      const chatgptTask = refreshChatgptUsage({ force: !!force })
+      const chatgptTask = refreshChatgptUsage({ force: !!force, includeBreakdown: false })
         .catch((err) => {
           console.warn('ChatGPT usage refresh failed:', err?.message || err)
         })
@@ -1116,7 +1125,7 @@ function computeResetsForView(deviceId = null) {
   const isCurrentOrLocal = eff === 'local' || (viewState.currentKeyId && eff === viewState.currentKeyId)
 
   if (isCurrentOrLocal) {
-    return mergeLiveLimits(entries, buildLiveByCli(), now, labels, index)
+    return foldChatgptLiveIntoCodex(mergeLiveLimits(entries, buildLiveByCli(), now, labels, index), { now })
   }
 
   const cloudSnap = db.cloudOverview(eff)
@@ -1124,12 +1133,18 @@ function computeResetsForView(deviceId = null) {
 
   if (eff === 'account') {
     const mergedLocal = mergeLiveLimits(entries, buildLiveByCli(), now, labels, index)
-    return mergeCloudResetsIntoEntries(mergedLocal, cloudResets, { preferExistingLive: true })
+    return foldChatgptLiveIntoCodex(
+      mergeCloudResetsIntoEntries(mergedLocal, cloudResets, { preferExistingLive: true }),
+      { now }
+    )
   }
 
   // Specific remote device: overlay that device's synced live quota windows and
   // append any remote-only synthetic live quota entries.
-  return mergeCloudResetsIntoEntries(entries, cloudResets, { preferExistingLive: false })
+  return foldChatgptLiveIntoCodex(
+    mergeCloudResetsIntoEntries(entries, cloudResets, { preferExistingLive: false }),
+    { now }
+  )
 }
 
 function broadcastDeviceView() {

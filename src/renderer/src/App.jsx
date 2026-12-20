@@ -9,7 +9,7 @@ import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFo
 const FIXED_CLI = {
   claude: { label: 'Claude Code', color: '#d97757' },
   chatgpt: { label: 'ChatGPT', color: '#10a37f' },
-  codex: { label: 'Codex', color: '#0f8f6f' },
+  codex: { label: 'Codex', color: '#10a37f' },
   gemini: { label: 'Gemini', color: '#4285f4' },
   agy: { label: 'Antigravity', color: '#a142f4' },
   cursor: { label: 'Cursor', color: '#6366f1' },
@@ -585,11 +585,22 @@ export default function App() {
   for (const p of snap.providers || []) {
     if (p?.error?.status) providerError.set(p.id, p.error.status)
   }
+  const hasCodexPresence =
+    (snap.perCli?.codex?.total || 0) > 0 || (per.codex?.total || 0) > 0 || planByCli.has('codex')
+  const hasExplicitChatgptPlan = Boolean(planByCli.get('chatgpt') && planByCli.get('chatgpt').id !== 'live:chatgpt')
   const cliOrder = ORDER.filter((c) => {
     if ((per[c]?.total || 0) > 0 || providerError.has(c)) return true
-    // ChatGPT quota is an account percent, not a local token total. Keep the
-    // card visible when live windows or account model shares are present.
-    if (c === 'chatgpt' && (hasLive(c) || chatgptHasAnyModels || snap.chatgpt?.currentModel)) return true
+    // ChatGPT has no integer token counts; its live quota already feeds the
+    // shared Codex / ChatGPT Plus card. Only render a standalone ChatGPT card
+    // as a fallback when no Codex usage/plan exists (or the user explicitly
+    // bound a subscription to `chatgpt`).
+    if (
+      c === 'chatgpt' &&
+      (hasExplicitChatgptPlan || !hasCodexPresence) &&
+      (hasLive(c) || chatgptHasAnyModels || snap.chatgpt?.currentModel)
+    ) {
+      return true
+    }
     return false
   }).sort((a, b) => {
     const d = (hasLive(b) ? 1 : 0) - (hasLive(a) ? 1 : 0)

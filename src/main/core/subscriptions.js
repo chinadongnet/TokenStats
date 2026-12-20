@@ -1059,6 +1059,70 @@ export function pickFresherChatgptSnapshot(a, b) {
   return a
 }
 
+// Fold synthetic `live:chatgpt` quota entries into the shared `codex` entry
+// (e.g. a ChatGPT Plus subscription bound to `codex`) using observedAt
+// freshness, so legacy multi-device snapshots carrying `live:chatgpt` never
+// produce a duplicate ChatGPT card alongside Codex. Keeps `live:chatgpt` intact
+// only when no Codex entry exists or a user subscription explicitly binds
+// `chatgpt`.
+export function foldChatgptLiveIntoCodex(entries, { now = Date.now() } = {}) {
+  const list = Array.isArray(entries) ? entries : []
+  if (!list.length) return list
+  const clisOf = (e) =>
+    new Set(
+      (e?.bindings || [])
+        .map((b) => b?.cli)
+        .concat(e?.clis || [])
+        .filter(Boolean)
+    )
+  const isSyntheticChatgpt = (e) => {
+    if (!e || Number(e.monthlyUsd) > 0) return false
+    const clis = clisOf(e)
+    return (e.id === 'live:chatgpt' || clis.size === 1) && clis.has('chatgpt') && !clis.has('codex')
+  }
+  const hasExplicitChatgptSub = list.some((e) => !isSyntheticChatgpt(e) && clisOf(e).has('chatgpt'))
+  const codexIdx = list.findIndex((e) => clisOf(e).has('codex'))
+  if (hasExplicitChatgptSub || codexIdx < 0) return list
+
+  let codexEntry = list[codexIdx]
+  let folded = false
+  const out = []
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i]
+    if (isSyntheticChatgpt(e)) {
+      const incomingLive = (e.windows || []).filter((w) => w && w.source !== 'estimate')
+      if (incomingLive.length) {
+        const curLive = (codexEntry.windows || []).filter((w) => w && w.source !== 'estimate')
+        const mergedLive = mergeFresherLiveWindows(curLive, incomingLive, {
+          fallbackA: codexEntry._updatedAt || 0,
+          fallbackB: e._updatedAt || 0,
+          preferAOnTie: true,
+          now,
+        })
+        const livePeriods = new Set(mergedLive.map((w) => w.period || w.label))
+        const keptEst = (codexEntry.windows || []).filter(
+          (w) => w && w.source === 'estimate' && !livePeriods.has(w.period || w.label)
+        )
+        const windows = [...mergedLive, ...keptEst].sort(
+          (a, b) => (a.periodMs || (a.windowMinutes || 0) * 60000) - (b.periodMs || (b.windowMinutes || 0) * 60000)
+        )
+        codexEntry = {
+          ...codexEntry,
+          windows,
+          ...(mergedLive.length ? { source: 'live' } : {}),
+        }
+      }
+      folded = true
+      continue
+    }
+    out.push(e)
+  }
+  if (!folded) return list
+  const newCodexIdx = out.findIndex((e) => e === list[codexIdx])
+  if (newCodexIdx >= 0) out[newCodexIdx] = codexEntry
+  return out
+}
+
 function cursorApiRenewal(windows, nowMs) {
   const month = (windows || []).find(
     (w) => w.source === 'live' && w.period === 'monthly' && w.open && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > nowMs

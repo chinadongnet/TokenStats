@@ -225,7 +225,7 @@ export const CLI_META = {
     color: '#10a37f',
     root: process.platform === 'darwin' ? path.join(home, 'Library', 'Caches', 'Codex') : path.join(home, '.codex'),
   },
-  codex: { label: 'Codex', color: '#0f8f6f', root: PRIMARY.codex },
+  codex: { label: 'Codex', color: '#10a37f', root: PRIMARY.codex },
   gemini: { label: 'Gemini', color: '#4285f4', root: PRIMARY.gemini },
   agy: { label: 'Antigravity', color: '#a142f4', root: PRIMARY.agy },
   cursor: { label: 'Cursor', color: '#6366f1', root: PRIMARY.cursor },

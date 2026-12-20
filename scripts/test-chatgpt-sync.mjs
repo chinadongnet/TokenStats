@@ -28,6 +28,7 @@ const {
   mergeFresherLiveWindows,
   reconcileOpenAiQuotaWindows,
   pickFresherChatgptSnapshot,
+  foldChatgptLiveIntoCodex,
 } = await import('../src/main/core/subscriptions.js')
 const { buildStatusSnapshot } = await import('../src/main/core/cloudSync.js')
 const { UsageDb } = await import('../src/main/core/db.js')
@@ -166,8 +167,9 @@ const rec3 = reconcileOpenAiQuotaWindows([], staleCodex, { sharedAccount: false,
 assert.equal(rec3.chatgpt.length, 0)
 assert.equal(rec3.codex.length, 2)
 
-// 3. Cross-device status sync: observedAt beats older device even in account view,
-//    and remote device views never leak another device's chatgpt snapshot.
+// 3. Cross-device status sync: live wham/usage feeds ChatGPT Plus (codex)
+//    without emitting a duplicate live:chatgpt card, and legacy MacBook
+//    live:chatgpt entries fold cleanly into ChatGPT Plus by observedAt.
 const db = await new UsageDb({ dbPath: path.join(tmp, 'test.sqlite') }).open()
 db.upsertSubscription({
   id: 'sub-plus',
@@ -182,7 +184,7 @@ const fakeStore = { dedupedRecords: () => [] }
 const statusWin = buildStatusSnapshot({
   db,
   store: fakeStore,
-  liveByCli: { chatgpt: liveChatgpt, codex: liveChatgpt },
+  liveByCli: { chatgpt: [], codex: liveChatgpt },
   chatgpt: {
     ok: true,
     source: 'live',
@@ -190,23 +192,30 @@ const statusWin = buildStatusSnapshot({
     planType: 'plus',
     accountHash: hashChatgptAccount('acct-secret-12345'),
     currentModel: null,
-    modelRange: p30.modelRange,
-    models: p30.models,
-    scopes: p30.scopes,
+    modelRange: null,
+    models: [],
     tokenCountsAvailable: false,
   },
   appVersion: '0.2.58',
 })
-assert.ok(statusWin.chatgpt, 'status snapshot should include chatgpt')
-assert.equal(statusWin.chatgpt.planType, 'plus')
+assert.equal(statusWin.chatgpt, undefined, 'codex-backed sync should not bloat status with unused chatgpt breakdown')
+assert.equal(statusWin.resets.some((r) => r.id === 'live:chatgpt'), false, 'should not emit duplicate live:chatgpt alongside ChatGPT Plus')
 assert.ok(!JSON.stringify(statusWin).includes('acct-secret-12345'), 'raw account id must never be synced')
-assert.equal(statusWin.resets.find((r) => r.id === 'live:chatgpt').windows[0].observedAt, now)
+assert.equal(statusWin.resets.find((r) => r.id === 'sub-plus').windows[0].observedAt, now)
+assert.equal(statusWin.cliMeta.codex.accountId, hashChatgptAccount('acct-secret-12345'))
 
-// Simulate MacBook syncing slightly later with OLDER observedAt (stale macOS cache)
+// Simulate legacy MacBook syncing slightly later with OLDER observedAt in live:chatgpt
 const statusMacStale = {
   generatedAt: now + 10000,
   cliMeta: { chatgpt: { label: 'ChatGPT', color: '#10a37f' } },
   resets: [
+    {
+      id: 'sub-plus',
+      planName: 'ChatGPT Plus',
+      monthlyUsd: 20,
+      clis: ['codex'],
+      windows: [],
+    },
     {
       id: 'live:chatgpt',
       planName: 'ChatGPT',
@@ -236,16 +245,29 @@ db.saveCloudAccountSync({
 })
 
 const accOverview = db.cloudOverview('account', now + 20000)
-const accCg = accOverview.cloudResets.find((r) => r.id === 'live:chatgpt')
-assert.equal(accCg.windows[0].remainingPercent, 48, 'fresher observedAt (Windows 48%) must beat MacBook stale cache (100%)')
-assert.equal(accCg.windows[1].remainingPercent, 76)
-assert.equal(accOverview.chatgpt?.planType, 'plus')
-assert.equal(accOverview.chatgpt?.scopes?.month?.range, '2026-11-25 – 2026-12-19')
+assert.equal(accOverview.cloudResets.some((r) => r.id === 'live:chatgpt'), false, 'legacy live:chatgpt must fold into ChatGPT Plus in account view')
+const accPlus = accOverview.cloudResets.find((r) => r.id === 'sub-plus')
+assert.equal(accPlus.windows[0].remainingPercent, 48, 'fresher observedAt (Windows 48%) must beat MacBook stale live:chatgpt (100%)')
+assert.equal(accPlus.windows[1].remainingPercent, 76)
+
+// On MacBook single-device view where codex windows are empty, folding promotes MacBook's own live:chatgpt into ChatGPT Plus
+const macOverview = db.cloudOverview('dev-mac', now + 20000)
+const macFolded = foldChatgptLiveIntoCodex(macOverview.cloudResets, { now: now + 20000 })
+assert.equal(macFolded.some((r) => r.id === 'live:chatgpt'), false)
+assert.equal(macFolded.find((r) => r.id === 'sub-plus').windows[0].remainingPercent, 100)
+
+// Pure ChatGPT-only view (no codex entry at all) keeps live:chatgpt fallback intact
+const chatgptOnly = foldChatgptLiveIntoCodex([
+  { id: 'live:chatgpt', name: 'ChatGPT', monthlyUsd: 0, bindings: [{ cli: 'chatgpt' }], windows: liveChatgpt },
+], { now })
+assert.equal(chatgptOnly.length, 1)
+assert.equal(chatgptOnly[0].id, 'live:chatgpt')
 
 const miniOverview = db.cloudOverview('dev-mini', now + 20000)
 assert.equal(miniOverview.chatgpt, null, 'remote device without chatgpt status must not inherit another device')
 
-// 4. Retry on transient failure + preserve state on later error
+// 4. Lightweight default refresh skips breakdown, retries transient failure,
+//    and preserves previous good state on later outage.
 const origFetch = globalThis.fetch
 let usageCalls = 0
 let breakdownCalls = 0
@@ -276,11 +298,16 @@ try {
   }
   await refreshChatgptUsage({ force: true })
   assert.equal(usageCalls, 2, 'should retry cold-start ERR_CONNECTION_CLOSED once and succeed')
-  assert.equal(breakdownCalls, 1)
+  assert.equal(breakdownCalls, 0, 'default lightweight quota refresh should not fetch breakdown')
   assert.equal(chatgptSnapshot().ok, true)
   assert.equal(chatgptResetWindows().length, 2)
   assert.equal(chatgptResetWindows()[0].remainingPercent, 48)
   assert.ok(chatgptResetWindows()[0].observedAt > 0)
+
+  // Explicit includeBreakdown still populates normalized scopes when requested
+  await refreshChatgptUsage({ force: true, includeBreakdown: true })
+  assert.equal(breakdownCalls, 1)
+  assert.equal(chatgptSnapshot().scopes.month.models.length > 0, true)
 
   // Later total network outage must preserve previous good state instead of wiping it
   globalThis.fetch = async () => {

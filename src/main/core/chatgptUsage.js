@@ -484,7 +484,7 @@ function applyState(next) {
   }
 }
 
-export async function refreshChatgptUsage({ force = false } = {}) {
+export async function refreshChatgptUsage({ force = false, includeBreakdown = false } = {}) {
   if (inFlight) return inFlight
   const now = Date.now()
   if (!force && now < retryAt) return state
@@ -511,13 +511,12 @@ export async function refreshChatgptUsage({ force = false } = {}) {
     const endDate = utcToday > today ? utcToday : today
     const startDate = shiftYmd(today, -(BREAKDOWN_DAYS - 1))
     const cacheFresh = cached.usageMtimeMs && now - cached.usageMtimeMs < MIN_FETCH_INTERVAL_MS
-    const breakdownFresh = cached.modelRange === today
+    const breakdownFresh = !includeBreakdown || cached.modelRange === today
     if (auth && (force || !cacheFresh || !breakdownFresh)) {
       let anyLiveOk = false
       let anyError = null
-      // Fetch wham/usage first (warms TLS/HTTP2 on cold start), then the 90d
-      // daily breakdown independently so a transient failure on one endpoint
-      // never wipes out the other.
+      // Fetch wham/usage (lightweight real-time OpenAI 5h/weekly quota).
+      // Only fetch the 90d model-share breakdown when explicitly requested.
       try {
         const usageJson = await fetchJson(USAGE_URL, auth)
         usage = parseUsage(usageJson, Date.now())
@@ -526,19 +525,21 @@ export async function refreshChatgptUsage({ force = false } = {}) {
         anyError = err
         console.warn('ChatGPT quota usage refresh failed:', err?.message || err)
       }
-      try {
-        const breakdownJson = await fetchJson(
-          `${BREAKDOWN_URL}?start_date=${startDate}&end_date=${endDate}&group_by=day`,
-          auth
-        )
-        const parsed = parseBreakdownScopes(breakdownJson, today)
-        models = parsed.models
-        modelRange = parsed.modelRange
-        scopes = parsed.scopes
-        anyLiveOk = true
-      } catch (err) {
-        anyError = anyError || err
-        console.warn('ChatGPT model breakdown refresh failed:', err?.message || err)
+      if (includeBreakdown) {
+        try {
+          const breakdownJson = await fetchJson(
+            `${BREAKDOWN_URL}?start_date=${startDate}&end_date=${endDate}&group_by=day`,
+            auth
+          )
+          const parsed = parseBreakdownScopes(breakdownJson, today)
+          models = parsed.models
+          modelRange = parsed.modelRange
+          scopes = parsed.scopes
+          anyLiveOk = true
+        } catch (err) {
+          anyError = anyError || err
+          console.warn('ChatGPT model breakdown refresh failed:', err?.message || err)
+        }
       }
       if (anyLiveOk) {
         source = 'live'

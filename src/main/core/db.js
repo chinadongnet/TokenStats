@@ -9,6 +9,7 @@ import {
   ANCHORED_PERIODS,
   mergeFresherLiveWindows,
   pickFresherChatgptSnapshot,
+  foldChatgptLiveIntoCodex,
 } from './subscriptions.js'
 import { decodeArchiveJson, encodeArchiveJson, isCompressedArchive } from './archiveCodec.js'
 import { writeFileAtomicSync } from './atomicWrite.js'
@@ -3376,7 +3377,7 @@ function mergeCloudStatus(devicesWithStatus) {
     updatedAt: newest.updatedAt,
     appVersion: newest.status?.appVersion || newest.appVersion || null,
     cliMeta,
-    resets: mergedResets,
+    resets: foldChatgptLiveIntoCodex(mergedResets, { now }),
     plans: newestWith('plans')?.status?.plans || [],
     resetsTz: resetsSrc?.tz || null,
     ...(mergedChatgpt ? { chatgpt: mergedChatgpt } : {}),

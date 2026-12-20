@@ -221,10 +221,16 @@ export function buildStatusSnapshot({ db, store, liveByCli, chatgpt = null, appV
   if (cursorAccountId && cliMeta.cursor) {
     cliMeta.cursor = { ...cliMeta.cursor, accountId: cursorAccountId }
   }
-  const chatgptStatus = serializeChatgptForCloud(chatgpt)
-  if (chatgptStatus?.accountHash) {
-    if (cliMeta.chatgpt) cliMeta.chatgpt = { ...cliMeta.chatgpt, accountId: chatgptStatus.accountHash }
-    if (cliMeta.codex) cliMeta.codex = { ...cliMeta.codex, accountId: chatgptStatus.accountHash }
+  const includeChatgptStatus = Boolean(
+    chatgpt?.ok &&
+      ((Array.isArray(liveByCli?.chatgpt) && liveByCli.chatgpt.length > 0) ||
+        subs.some((s) => s.active && (s.bindings || []).some((b) => b?.cli === 'chatgpt')))
+  )
+  const chatgptStatus = includeChatgptStatus ? serializeChatgptForCloud(chatgpt) : null
+  const openAiAccountHash = chatgpt?.accountHash || null
+  if (openAiAccountHash) {
+    if (cliMeta.codex) cliMeta.codex = { ...cliMeta.codex, accountId: openAiAccountHash }
+    if (chatgptStatus && cliMeta.chatgpt) cliMeta.chatgpt = { ...cliMeta.chatgpt, accountId: openAiAccountHash }
   }
   for (const p of db.listLitellmProviders()) {
     if (p.enabled) {
