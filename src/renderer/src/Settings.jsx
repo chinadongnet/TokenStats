@@ -1004,7 +1004,6 @@ function SubForm({ draft, setDraft, providers, onSave, onCancel, saving }) {
 
   const sources = [
     ...FIXED_SOURCES,
-    ...(draft.bindings.some((b) => b.cli === 'chatgpt') ? [{ id: 'chatgpt', label: 'ChatGPT' }] : []),
     ...providers.filter((p) => p.enabled).map((p) => ({ id: 'litellm:' + p.id, label: p.name, provider: p })),
   ]
 

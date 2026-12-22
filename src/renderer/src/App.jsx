@@ -14,7 +14,7 @@ const FIXED_CLI = {
   agy: { label: 'Antigravity', color: '#a142f4' },
   cursor: { label: 'Cursor', color: '#6366f1' },
 }
-const FIXED_ORDER = ['claude', 'chatgpt', 'codex', 'gemini', 'agy', 'cursor']
+const FIXED_ORDER = ['claude', 'codex', 'gemini', 'agy', 'cursor']
 // Cheap insurance for the rare case a snapshot references a provider that was
 // just deleted (stale-by-one-tick), so a lookup never renders `undefined`.
 const FALLBACK_META = (id) => ({ label: id.startsWith('litellm:') ? '(deleted provider)' : id, color: '#5b6172' })
@@ -171,36 +171,6 @@ const md = (ms) => {
   return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
-const fmtIsoDateShort = (iso, withYear = false) => {
-  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/)
-  if (!m) return String(iso || '')
-  return withYear ? `${m[1]}/${Number(m[2])}/${Number(m[3])}` : `${Number(m[2])}/${Number(m[3])}`
-}
-
-const fmtChatgptRange = (range) => {
-  if (!range) return ''
-  const parts = String(range).split(/\s*[–-]\s*(?=\d{4}-\d{2}-\d{2})/)
-  if (parts.length === 2) {
-    const crossYear = parts[0].slice(0, 4) !== parts[1].slice(0, 4)
-    return `${fmtIsoDateShort(parts[0], crossYear)} – ${fmtIsoDateShort(parts[1], crossYear)}`
-  }
-  return fmtIsoDateShort(range)
-}
-
-const fmtChatgptPlanType = (planType) => {
-  const raw = String(planType || '').trim()
-  if (!raw) return ''
-  const map = { plus: 'Plus', pro: 'Pro', team: 'Team', enterprise: 'Enterprise', free: 'Free', go: 'Go' }
-  return map[raw.toLowerCase()] || raw.charAt(0).toUpperCase() + raw.slice(1)
-}
-
-const fmtSharePct = (pct) => {
-  const v = Number(pct) || 0
-  if (v >= 1) return `${Math.round(v)}%`
-  if (v >= 0.1) return `${v.toFixed(1)}%`
-  return '<0.1%'
-}
-
 // The exact global range used for the card's aggregate. Plan-specific quota and
 // billing cycles are shown separately below, and can have different anchors;
 // labeling this line with one of those cycles would misdescribe these numbers.
@@ -313,19 +283,16 @@ function ModelBar({ models, color }) {
       </div>
       <div className="mlist">
         {models.map((m, i) => {
-          const isPct = m.percent != null
-          const rate = isPct ? null : formatModelRate(m, t)
-          const avg = isPct ? null : formatModelAvg(m, t)
-          const tip = isPct
-            ? `${m.model} · ${Number(m.percent.toFixed(1))}%`
-            : formatModelTooltip(m, t, compact, usd)
+          const rate = formatModelRate(m, t)
+          const avg = formatModelAvg(m, t)
+          const tip = formatModelTooltip(m, t, compact, usd)
           return (
             <div className="mitem" key={m.cli + m.model} title={tip}>
               <div className="mitem-top">
                 <i style={{ background: cols[i] }} />
                 <span className="mitem-name">{shortModel(m.model)}</span>
-                <b className="mitem-tok">{isPct ? fmtSharePct(m.percent) : compact(m.total)}</b>
-                {!isPct && <span className="mitem-cost">${usd(m.cost)}</span>}
+                <b className="mitem-tok">{compact(m.total)}</b>
+                <span className="mitem-cost">${usd(m.cost)}</span>
               </div>
               {(rate || avg) && (
                 <div className="mitem-sub">
@@ -574,13 +541,6 @@ export default function App() {
   const openLiveWindow = (plan) =>
     (plan?.windows || []).find((w) => w.source === 'live' && w.open !== false && (!w.end || w.end > now)) || null
   const hasOpenLive = (c) => Boolean(openLiveWindow(planByCli.get(c)))
-  const chatgptScope = snap.chatgpt?.scopes?.[scope] || null
-  const chatgptModels = chatgptScope ? chatgptScope.models || [] : snap.chatgpt?.models || []
-  const chatgptRange = chatgptScope ? chatgptScope.range : snap.chatgpt?.modelRange
-  const chatgptIsFallback = Boolean(chatgptScope?.isFallback)
-  const chatgptHasAnyModels =
-    chatgptModels.length > 0 ||
-    Object.values(snap.chatgpt?.scopes || {}).some((sc) => Array.isArray(sc?.models) && sc.models.length > 0)
   // A rejected LiteLLM admin key has no fresh rows, so the day/week/month
   // totals stay 0 and the card would vanish — the same look as "no usage".
   // Keep that provider on screen and say the key was rejected.
@@ -588,26 +548,13 @@ export default function App() {
   for (const p of snap.providers || []) {
     if (p?.error?.status) providerError.set(p.id, p.error.status)
   }
-  const hasCodexPresence =
-    (snap.perCli?.codex?.total || 0) > 0 || (per.codex?.total || 0) > 0 || planByCli.has('codex')
-  const hasExplicitChatgptPlan = Boolean(planByCli.get('chatgpt') && planByCli.get('chatgpt').id !== 'live:chatgpt')
   const cliOrder = ORDER.filter((c) => {
+    if (c === 'chatgpt') return false
     if ((per[c]?.total || 0) > 0 || providerError.has(c)) return true
     // Codex carries the shared live OpenAI (ChatGPT Plus / Codex) quota even
     // before the first local Codex turn of the day (or on a device with no
     // local Codex rollouts), so keep it visible whenever live quota is open.
-    if (c === 'codex' && hasOpenLive('codex')) return true
-    // ChatGPT has no integer token counts; its live quota already feeds the
-    // shared Codex / ChatGPT Plus card. Only render a standalone ChatGPT card
-    // as a fallback when no Codex usage/plan exists (or the user explicitly
-    // bound a subscription to `chatgpt`).
-    if (
-      c === 'chatgpt' &&
-      (hasExplicitChatgptPlan || !hasCodexPresence) &&
-      (hasLive(c) || chatgptHasAnyModels || snap.chatgpt?.currentModel)
-    ) {
-      return true
-    }
+    if (c === 'codex' && (hasOpenLive('codex') || hasOpenLive('chatgpt'))) return true
     return false
   }).sort((a, b) => {
     const d = (hasLive(b) ? 1 : 0) - (hasLive(a) ? 1 : 0)
@@ -783,11 +730,9 @@ export default function App() {
             const d = per[c] || { total: 0, cost: 0, count: 0 }
             const meta = CLI[c] || FALLBACK_META(c)
             const authStatus = providerError.get(c)
-            const plan = planByCli.get(c)
+            const plan = planByCli.get(c) || (c === 'codex' ? chatgptPlan : null)
             const live = !!(plan && plan.windows.some((w) => w.source === 'live'))
-            const ms = c === 'chatgpt'
-              ? chatgptModels.map((m) => ({ cli: 'chatgpt', model: m.model, total: m.percent, cost: 0, percent: m.percent }))
-              : (modelsByCli.get(c) || [])
+            const ms = modelsByCli.get(c) || []
             return (
               <div
                 className="pcard"
@@ -800,15 +745,7 @@ export default function App() {
                   <span className="pdot" />
                   <span className="pnm">
                     <b>{meta.label}</b>
-                    {c === 'chatgpt' ? (
-                      plan && plan.id !== 'live:chatgpt' ? (
-                        <span className="pplan">{plan.name}</span>
-                      ) : snap.chatgpt?.planType ? (
-                        <span className="pplan">{fmtChatgptPlanType(snap.chatgpt.planType)}</span>
-                      ) : null
-                    ) : (
-                      plan && <span className="pplan">{plan.name}</span>
-                    )}
+                    {plan && <span className="pplan">{plan.name}</span>}
                   </span>
                   {live && (
                     <span className="src live" title={t('app.liveQuotaTip', { label: meta.label })}>
@@ -816,20 +753,15 @@ export default function App() {
                     </span>
                   )}
                   <span className="ptot">
-                    {(c === 'chatgpt' || c === 'codex') && !(d.total > 0) && live ? (() => {
-                      const qw = openLiveWindow(plan) || (c === 'chatgpt' ? chatgptQuotaWindow : null)
+                    {c === 'codex' && !(d.total > 0) && live ? (() => {
+                      const qw = openLiveWindow(plan) || chatgptQuotaWindow
                       return (
                         <>
                           <b>{qw ? `${Math.round(qw.remainingPercent)}%` : '—'}</b>
                           <span className="pc">{t('app.quota')}</span>
                         </>
                       )
-                    })() : c === 'chatgpt' && !(d.total > 0) ? (
-                      <>
-                        <b>{chatgptQuotaWindow ? `${Math.round(chatgptQuotaWindow.remainingPercent)}%` : '—'}</b>
-                        <span className="pc">{t('app.quota')}</span>
-                      </>
-                    ) : (
+                    })() : (
                       <>
                         <b>{compact(d.total)}</b>
                         <span className="pc">${usd(d.cost)}</span>
@@ -841,7 +773,7 @@ export default function App() {
                     plan's fee for the SAME span. A plan bound to several CLIs
                     shows its full share on each of their cards — the fee is not
                     split, since there's no meaningful way to attribute it. */}
-                {!(c === 'chatgpt' && !(d.total > 0)) && (scope === 'all' ? planPaidAllTime(plan, c) > 0 : Boolean(plan && plan.monthlyUsd > 0)) && (() => {
+                {(scope === 'all' ? planPaidAllTime(plan, c) > 0 : Boolean(plan && plan.monthlyUsd > 0)) && (() => {
                   const fee =
                     scope === 'all'
                       ? planPaidAllTime(plan, c)
@@ -870,26 +802,6 @@ export default function App() {
                   <div className="perr">{t('app.litellmAuth', { status: authStatus })}</div>
                 )}
                 {live && <QuotaBig plan={plan} now={now} color={meta.color} />}
-                {c === 'chatgpt' && (snap.chatgpt?.currentModel || chatgptRange || chatgptModels.length > 0) && (() => {
-                  const rangeShort = fmtChatgptRange(chatgptRange)
-                  const prefix = snap.chatgpt?.currentModel
-                    ? `${snap.chatgpt.currentModel} · `
-                    : ''
-                  const label =
-                    scope === 'day' && chatgptIsFallback && rangeShort
-                      ? `${prefix}${t('app.chatgptDayFallback', { range: rangeShort })}`
-                      : rangeShort
-                        ? `${prefix || `${t('app.chatgptShareLabel')} · `}${rangeShort}`
-                        : snap.chatgpt?.currentModel || t('app.chatgptShareLabel')
-                  return (
-                    <div
-                      className="chatgpt-meta"
-                      title={t('app.chatgptShareTip', { range: chatgptRange || '—' })}
-                    >
-                      {label}
-                    </div>
-                  )
-                })()}
                 {ms.length > 0 && <ModelBar models={ms} color={meta.color} />}
               </div>
             )
