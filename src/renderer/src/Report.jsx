@@ -9,7 +9,6 @@ import { formatModelAvg, formatModelRate, formatModelTooltip } from './pricingFo
 // them can appear alongside these 5 without any code change per provider.
 const FIXED_CLI = {
   claude: { label: 'Claude Code', color: '#d97757' },
-  chatgpt: { label: 'ChatGPT', color: '#10a37f' },
   codex: { label: 'Codex', color: '#10a37f' },
   gemini: { label: 'Gemini', color: '#4285f4' },
   agy: { label: 'Antigravity', color: '#a142f4' },
@@ -123,12 +122,13 @@ export default function Report() {
       window.api.subsBreakdown(fromMs, toMs),
     ])
     setSpan(sp)
-    setHourly(h)
-    setDaily(d)
-    setModels(m)
-    setProjects(p)
-    setDayModels(dm)
-    setDayProjects(dp)
+    const notChatgpt = (row) => row?.cli !== 'chatgpt'
+    setHourly((h || []).filter(notChatgpt))
+    setDaily((d || []).filter(notChatgpt))
+    setModels((m || []).filter(notChatgpt))
+    setProjects((p || []).filter(notChatgpt))
+    setDayModels((dm || []).filter(notChatgpt))
+    setDayProjects((dp || []).filter(notChatgpt))
     setPlanBd(bd)
   }
 
@@ -177,7 +177,7 @@ export default function Report() {
     }
     for (const row of [...daily, ...hourly, ...models, ...dayModels]) {
       const cliId = row?.cli
-      if (cliId && !FIXED_CLI[cliId] && !dynMap.has(cliId)) {
+      if (cliId && cliId !== 'chatgpt' && !FIXED_CLI[cliId] && !dynMap.has(cliId)) {
         dynMap.set(cliId, { id: cliId, label: FALLBACK_META(cliId).label, color: '#f59e0b' })
       }
     }
@@ -201,7 +201,8 @@ export default function Report() {
 
   async function loadRequests() {
     const res = await window.api.reportRequests({ dayStartMs: day, cli: reqCli === 'all' ? null : reqCli })
-    setRequests(res || { rows: [], count: 0 })
+    const rows = (res?.rows || []).filter((r) => r?.cli !== 'chatgpt')
+    setRequests({ rows, count: rows.length })
   }
   useEffect(() => { if (view === 'requests') loadRequests() }, [view, day, reqCli])
   useEffect(() => window.api.onReportUpdated(() => { if (view === 'requests') loadRequests() }), [view, day, reqCli])
@@ -218,7 +219,7 @@ export default function Report() {
 
   // ---- shape data for charts (filtered by active brands) ----
   const hourData = useMemo(() => {
-    const arr = Array.from({ length: 24 }, (_, h) => ({ label: h, segs: { claude: 0, chatgpt: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 }))
+    const arr = Array.from({ length: 24 }, (_, h) => ({ label: h, segs: { claude: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 }))
     for (const r of hourly) {
       if (!brands.has(r.cli)) continue
       const h = new Date(r.hour).getHours()
@@ -230,7 +231,7 @@ export default function Report() {
 
   const dayData = useMemo(() => {
     const map = new Map()
-    for (let t = fromMs; t < toMs; t += DAY) map.set(floorDay(t), { label: floorDay(t), segs: { claude: 0, chatgpt: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 })
+    for (let t = fromMs; t < toMs; t += DAY) map.set(floorDay(t), { label: floorDay(t), segs: { claude: 0, codex: 0, gemini: 0, agy: 0, cursor: 0 }, total: 0 })
     for (const r of daily) {
       if (!brands.has(r.cli)) continue
       const k = floorDay(r.day)

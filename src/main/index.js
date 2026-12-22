@@ -628,23 +628,18 @@ function refreshAgyLimits(force = false) {
 
 // Live per-CLI quota windows, shared by the popup's subs:resets handler and
 // the cloud-sync status snapshot so both always show identical numbers.
-// OpenAI's wham/usage quota feeds Codex / ChatGPT Plus directly; a standalone
-// `chatgpt` live entry is only emitted when an active subscription explicitly
-// binds `chatgpt` or when the account has no Codex usage/subscription at all.
+// OpenAI's wham/usage quota feeds the Codex / ChatGPT Plus card. ChatGPT
+// workspace usage and model-share percentages are not a statistics source,
+// and the popup never draws a standalone ChatGPT card.
 function buildLiveByCli() {
   const cgState = chatgptUsageState()
   const sharedOpenAi = cgState.source === 'live' || cgState.authMode === 'chatgpt'
   const { chatgpt, codex } = reconcileOpenAiQuotaWindows(chatgptResetWindows(), codexResetWindows(), {
     sharedAccount: sharedOpenAi,
   })
-  const subs = db ? db.listSubscriptions() : []
-  const explicitChatgptSub = subs.some((s) => s.active && (s.bindings || []).some((b) => b?.cli === 'chatgpt'))
-  const hasCodexSub = subs.some((s) => s.active && (s.bindings || []).some((b) => b?.cli === 'codex'))
-  const hasCodexLocal = Boolean(store?.dedupedRecords?.().some((r) => r.cli === 'codex'))
-  const hasCodexContext = hasCodexSub || hasCodexLocal || codexResetWindows().length > 0
   return {
-    chatgpt: explicitChatgptSub || !hasCodexContext ? chatgpt : [],
-    codex,
+    chatgpt: [],
+    codex: codex.length ? codex : chatgpt,
     claude: claudeResetWindows(),
     cursor: cursorResetWindows(),
     agy: agyResetWindows(),
@@ -762,7 +757,7 @@ function triggerCloudRefresh({ force = false, respectIntervals = false } = {}) {
           sendPopupSnapshot()
           // If the live ChatGPT fetch settled after the initial cloud sync
           // timeout (e.g. cold-start retry), push one follow-up sync so cloud
-          // receives the freshly updated quota windows and model shares.
+          // receives the freshly updated quota windows.
           const curSnap = chatgptSnapshot()
           if (syncedInitial && curSnap.ok && (curSnap.fetchedAt || 0) > prevChatgptFetchedAt) {
             const cfg = db?.getCloudSync()
@@ -936,21 +931,21 @@ function buildEffectiveSnapshot(baseSnap) {
   if (!db || !baseSnap) return baseSnap
   const viewState = db.getDeviceViewState()
   if (!viewState.hasCloudData || viewState.selectedDevice === 'local') {
-    return {
+    return withoutChatgptStats({
       ...baseSnap,
       isCloudOverview: false,
       selectedDevice: 'local',
       deviceView: viewState,
-    }
+    })
   }
   const cloudSnap = db.cloudOverview(viewState.selectedDevice)
   if (!cloudSnap) {
-    return {
+    return withoutChatgptStats({
       ...baseSnap,
       isCloudOverview: false,
       selectedDevice: 'local',
       deviceView: viewState,
-    }
+    })
   }
   const provMap = new Map()
   for (const p of baseSnap.providers || []) provMap.set(p.id, p)
@@ -961,12 +956,65 @@ function buildEffectiveSnapshot(baseSnap) {
     : viewState.selectedDevice === 'account'
       ? pickFresherChatgptSnapshot(baseSnap.chatgpt, cloudSnap.chatgpt)
       : cloudSnap.chatgpt || null
-  return {
+  return withoutChatgptStats({
     ...baseSnap,
     ...cloudSnap,
     providers: [...provMap.values()],
     live: baseSnap.live,
     chatgpt: effChatgpt,
+  })
+}
+
+function sumCliTotals(perCli) {
+  return Object.values(perCli || {}).reduce((sum, row) => sum + (row?.total || 0), 0)
+}
+
+function dropChatgptCli(perCli) {
+  if (!perCli || !perCli.chatgpt) return perCli
+  const next = { ...perCli }
+  delete next.chatgpt
+  return next
+}
+
+function dropChatgptModels(rows) {
+  if (!Array.isArray(rows) || !rows.some((m) => m?.cli === 'chatgpt')) return rows
+  return rows.filter((m) => m?.cli !== 'chatgpt')
+}
+
+// ChatGPT workspace totals and quota-share model allocations are not usage
+// statistics. Strip them so day/week/month headers count Codex once.
+function withoutChatgptStats(snap) {
+  if (!snap) return snap
+  const todayPerCli = dropChatgptCli(snap.todayPerCli)
+  const weekPerCli = dropChatgptCli(snap.weekPerCli)
+  const monthPerCli = dropChatgptCli(snap.monthPerCli)
+  const perCli = dropChatgptCli(snap.perCli)
+  const strippedCli =
+    todayPerCli !== snap.todayPerCli ||
+    weekPerCli !== snap.weekPerCli ||
+    monthPerCli !== snap.monthPerCli ||
+    perCli !== snap.perCli
+  return {
+    ...snap,
+    todayPerCli,
+    weekPerCli,
+    monthPerCli,
+    perCli,
+    todayPerModel: dropChatgptModels(snap.todayPerModel),
+    weekPerModel: dropChatgptModels(snap.weekPerModel),
+    monthPerModel: dropChatgptModels(snap.monthPerModel),
+    perModel: dropChatgptModels(snap.perModel),
+    ...(strippedCli
+      ? {
+          totals: {
+            ...(snap.totals || {}),
+            today: sumCliTotals(todayPerCli),
+            week: sumCliTotals(weekPerCli),
+            month: sumCliTotals(monthPerCli),
+            all: sumCliTotals(perCli),
+          },
+        }
+      : {}),
   }
 }
 
