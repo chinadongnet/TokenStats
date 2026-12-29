@@ -1470,7 +1470,7 @@ export class UsageDb {
       startDate,
       active: active !== false ? 1 : 0,
       endDate: endDate || null,
-      bindings: JSON.stringify(Array.isArray(bindings) ? bindings : []),
+      bindings: JSON.stringify(normalizeSubscriptionBindings(bindings)),
       // no windows is stored as NULL so "not tracked" has one representation
       resetPeriods: periods.length ? JSON.stringify(periods) : null,
       resetAnchors: Object.keys(anchors).length ? JSON.stringify(anchors) : null,
@@ -1525,13 +1525,15 @@ export class UsageDb {
           : Array.isArray(cs.clis)
             ? cs.clis.map((cli) => ({ cli }))
             : []
-        const bindings = rawBindings
-          .filter((b) => b && b.cli)
-          .map((b) => ({
-            cli: b.cli,
-            keyAlias: b.keyAlias || prevAliasByCli.get(b.cli) || null,
-            models: Array.isArray(b.models) && b.models.length ? b.models : null,
-          }))
+        const bindings = normalizeSubscriptionBindings(
+          rawBindings
+            .filter((b) => b && b.cli)
+            .map((b) => ({
+              cli: b.cli,
+              keyAlias: b.keyAlias || prevAliasByCli.get(b.cli) || prevAliasByCli.get(b.cli === 'chatgpt' ? 'codex' : b.cli) || null,
+              models: Array.isArray(b.models) && b.models.length ? b.models : null,
+            }))
+        )
         const periods = RESET_PERIODS.filter((p) =>
           (Array.isArray(cs.resetPeriods) ? cs.resetPeriods : prev?.resetPeriods || []).includes(p)
         )
@@ -3142,6 +3144,24 @@ function parseResetAnchors(raw) {
   }
 }
 
+// ChatGPT is no longer a statistics source. Existing plans that still bind
+// `chatgpt` are treated as Codex bindings so live quota, fees, and usage
+// ownership stay on the Codex / ChatGPT Plus card.
+function normalizeSubscriptionBindings(bindings) {
+  const out = []
+  const seen = new Set()
+  for (const binding of Array.isArray(bindings) ? bindings : []) {
+    if (!binding || !binding.cli) continue
+    const cli = binding.cli === 'chatgpt' ? 'codex' : binding.cli
+    const next = { ...binding, cli }
+    const key = JSON.stringify([cli, next.keyAlias || '', Array.isArray(next.models) ? next.models : null])
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(next)
+  }
+  return out
+}
+
 function mapSubscriptionRow(r) {
   let bindings = []
   try {
@@ -3150,6 +3170,7 @@ function mapSubscriptionRow(r) {
   } catch {
     // malformed JSON in a hand-edited DB: treat as no bindings
   }
+  bindings = normalizeSubscriptionBindings(bindings)
   return {
     id: r.id,
     name: r.name,

@@ -966,7 +966,13 @@ function buildEffectiveSnapshot(baseSnap) {
 }
 
 function sumCliTotals(perCli) {
-  return Object.values(perCli || {}).reduce((sum, row) => sum + (row?.total || 0), 0)
+  const out = { total: 0, cost: 0, count: 0 }
+  for (const row of Object.values(perCli || {})) {
+    out.total += row?.total || 0
+    out.cost += row?.cost || 0
+    out.count += row?.count || 0
+  }
+  return out
 }
 
 function dropChatgptCli(perCli) {

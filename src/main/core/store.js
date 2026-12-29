@@ -1157,6 +1157,7 @@ export class Store extends EventEmitter {
     const dayEnd = dayStartMs != null ? dayStartMs + 24 * 3600 * 1000 : null
     const out = []
     for (const r of this.dedupedRecords()) {
+      if (r.cli === 'chatgpt') continue
       if (cli && r.cli !== cli) continue
       if (dayStartMs != null && (r.ts < dayStartMs || r.ts >= dayEnd)) continue
       out.push({

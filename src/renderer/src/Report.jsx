@@ -201,8 +201,7 @@ export default function Report() {
 
   async function loadRequests() {
     const res = await window.api.reportRequests({ dayStartMs: day, cli: reqCli === 'all' ? null : reqCli })
-    const rows = (res?.rows || []).filter((r) => r?.cli !== 'chatgpt')
-    setRequests({ rows, count: rows.length })
+    setRequests(res || { rows: [], count: 0 })
   }
   useEffect(() => { if (view === 'requests') loadRequests() }, [view, day, reqCli])
   useEffect(() => window.api.onReportUpdated(() => { if (view === 'requests') loadRequests() }), [view, day, reqCli])
