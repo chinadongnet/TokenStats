@@ -38,9 +38,19 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // show and on display changes so a resolution/DPI switch can't shrink it.
 const POPUP_W = 380
 const POPUP_H = 640
+const INGEST_THROTTLE_VISIBLE_MS = 4000
+const INGEST_THROTTLE_IDLE_MS = 30000
+const POPUP_IDLE_DESTROY_MS = 5 * 60 * 1000
+
+// Tray-only 2D UI with flat SVG charts: disabling GPU hardware acceleration
+// avoids spawning a heavy ANGLE/D3D GPU process (~70+ MB) for an idle tray app.
+app.disableHardwareAcceleration()
 
 let tray = null
 let win = null
+let popupIdleTimer = null
+let popupReady = false
+let popupShowPending = false
 let reportWin = null
 let settingsWin = null
 let cyclesWin = null
@@ -193,11 +203,12 @@ async function init() {
   ensureConfigFile() // create ~/.tokenstats/config.json template on first run
   ensureAutoLaunch() // reconcile login item with config.json (defaults to enabled on install)
 
-  // Register all IPC handlers BEFORE creating the BrowserWindow so the renderer
-  // can never race a missing handler while UsageDb.open() (and any startup
-  // VACUUM) is still running. Every handler safely tolerates null db/store.
+  // Register all IPC handlers BEFORE any BrowserWindow can be created so the
+  // renderer can never race a missing handler. The tray popup BrowserWindow is
+  // created lazily on first tray click (saving ~140 MB of idle Renderer + GPU
+  // memory at boot) unless AIMON_NO_HIDE is set for dev/test convenience.
   registerIpcHandlers()
-  createWindow()
+  if (process.env.AIMON_NO_HIDE) createWindow()
   createTray()
 
   // A resolution/DPI change can rescale the popup's physical size and clip its
@@ -237,7 +248,7 @@ async function init() {
   store.on('update', (snap) => {
     snap.chatgpt = chatgptSnapshot()
     lastSnapshot = snap
-    if (!scheduleIngest()) {
+    if (!scheduleIngest(snap)) {
       sendPopupSnapshot(snap)
     }
   })
@@ -252,13 +263,14 @@ async function init() {
   ingestNow({ persist: true }) // first full ingest after the initial local scan
   broadcastDeviceView()
   const migratedAgy = [
-    db?.markMigration('agy-output-cost-and-response-id-v1'),
-    db?.markMigration('agy-desktop-conversations-v1'),
-    db?.markMigration('gemini-4-pricing-v1'),
+    db?.markMigration('agy-output-cost-and-response-id-v1', { persist: false }),
+    db?.markMigration('agy-desktop-conversations-v1', { persist: false }),
+    db?.markMigration('gemini-4-pricing-v1', { persist: false }),
   ].some(Boolean)
   if (migratedAgy) {
     // Corrected historical AGY costs or newly indexed desktop AGY conversations
-    // can lie outside the normal 7-day sync window.
+    // can lie outside the normal 7-day sync window. Single persist via
+    // updateCloudSyncState covers all three migration flags in one export.
     db.updateCloudSyncState({ fullResync: true })
   }
   startCloudRefreshTimer() // hourly cloud/network refresh when idle
@@ -847,28 +859,37 @@ function startCloudRefreshTimer() {
   }, 60000)
 }
 
-// Throttle DB ingests: at most once every 4s, with a trailing run.
-function scheduleIngest() {
+// Throttle background DB ingests: 4s when Report/Cycles is open, 30s when
+// sitting idle in the tray. Explicit user actions call ingestNow() directly.
+function hasOpenDetailWindow() {
+  return Boolean(
+    (reportWin && !reportWin.isDestroyed() && reportWin.isVisible()) ||
+    (cyclesWin && !cyclesWin.isDestroyed() && cyclesWin.isVisible())
+  )
+}
+
+function scheduleIngest(snap = null) {
   if (!db || !store) return false
+  const interval = hasOpenDetailWindow() ? INGEST_THROTTLE_VISIBLE_MS : INGEST_THROTTLE_IDLE_MS
   const since = Date.now() - lastIngest
-  if (since >= 4000) {
-    return ingestNow({ persist: false })
+  if (since >= interval) {
+    return ingestNow({ persist: false, snap })
   }
   if (!ingestTimer) {
-    ingestTimer = setTimeout(() => { ingestTimer = null; ingestNow({ persist: false }) }, 4000 - since)
+    ingestTimer = setTimeout(() => { ingestTimer = null; ingestNow({ persist: false }) }, interval - since)
   }
   return false
 }
 
-function ingestNow({ persist = false } = {}) {
+function ingestNow({ persist = false, snap = null } = {}) {
   if (!db || !store) return false
   lastIngest = Date.now()
   let sent = false
   try {
     db.ingest(store.dedupedRecords(), { persist })
-    const snap = currentBaseSnapshot()
-    if (snap) {
-      sendPopupSnapshot(snap)
+    const baseSnap = snap || currentBaseSnapshot()
+    if (baseSnap) {
+      sendPopupSnapshot(baseSnap)
       sent = true
     }
     notifyReportUpdated()
@@ -1172,12 +1193,63 @@ function broadcastDeviceView() {
 function broadcastSnapshot() {
   if (!store) return
   const s = currentBaseSnapshot()
-  if (!scheduleIngest()) {
+  if (!scheduleIngest(s)) {
     sendPopupSnapshot(s)
   }
 }
 
-function createWindow() {
+function clearPopupIdleTimer() {
+  if (popupIdleTimer) {
+    clearTimeout(popupIdleTimer)
+    popupIdleTimer = null
+  }
+}
+
+function schedulePopupIdleDestroy() {
+  clearPopupIdleTimer()
+  if (process.env.AIMON_NO_HIDE) return
+  popupIdleTimer = setTimeout(() => {
+    popupIdleTimer = null
+    if (!win || win.isDestroyed() || win.isVisible() || popupExporting) return
+    if (win.webContents.isDevToolsOpened()) return
+    win.destroy()
+    win = null
+    popupReady = false
+    popupShowPending = false
+  }, POPUP_IDLE_DESTROY_MS)
+  popupIdleTimer.unref?.()
+}
+
+function revealPopupWindow() {
+  if (!win || win.isDestroyed()) return
+  clearPopupIdleTimer()
+  const wasVisible = win.isVisible()
+  const snap = currentBaseSnapshot()
+  if (snap) {
+    let eff = snap
+    try {
+      eff = buildEffectiveSnapshot(snap)
+    } catch (err) {
+      logMainError('showWindow.buildEffectiveSnapshot', err)
+    }
+    if (win && !win.isDestroyed()) win.webContents.send('snapshot', eff)
+    try {
+      updateTray(eff)
+    } catch (err) {
+      logMainError('showWindow.updateTray', err)
+    }
+  }
+  sizeWindow()
+  positionWindow()
+  win.show()
+  win.focus()
+  if (!wasVisible) triggerCloudRefresh()
+}
+
+function createWindow({ showWhenReady = false } = {}) {
+  clearPopupIdleTimer()
+  popupReady = false
+  popupShowPending = showWhenReady
   win = new BrowserWindow({
     width: POPUP_W,
     height: POPUP_H,
@@ -1195,12 +1267,34 @@ function createWindow() {
     },
   })
 
+  win.once('ready-to-show', () => {
+    popupReady = true
+    if (popupShowPending && win && !win.isDestroyed()) {
+      popupShowPending = false
+      revealPopupWindow()
+    }
+  })
+
   // Hide instead of close; hide when focus is lost (popup behaviour).
+  // Reclaim the hidden renderer process after POPUP_IDLE_DESTROY_MS of inactivity.
   win.on('close', (e) => {
     if (!app.isQuitting) {
       e.preventDefault()
       win.hide()
     }
+  })
+  win.on('hide', () => {
+    popupShowPending = false
+    schedulePopupIdleDestroy()
+  })
+  win.on('show', () => {
+    clearPopupIdleTimer()
+  })
+  win.on('closed', () => {
+    clearPopupIdleTimer()
+    win = null
+    popupReady = false
+    popupShowPending = false
   })
   win.on('blur', () => {
     if (popupExporting) return
@@ -1462,28 +1556,15 @@ function toggleWindow() {
 function showWindow() {
   try {
     if (!app.isReady()) return
-    if (!win || win.isDestroyed()) createWindow()
-    const wasVisible = !!(win && !win.isDestroyed() && win.isVisible())
-    const snap = currentBaseSnapshot()
-    if (snap) {
-      let eff = snap
-      try {
-        eff = buildEffectiveSnapshot(snap)
-      } catch (err) {
-        logMainError('showWindow.buildEffectiveSnapshot', err)
-      }
-      if (win && !win.isDestroyed()) win.webContents.send('snapshot', eff)
-      try {
-        updateTray(eff)
-      } catch (err) {
-        logMainError('showWindow.updateTray', err)
-      }
+    if (!win || win.isDestroyed()) {
+      createWindow({ showWhenReady: true })
+      return
     }
-    sizeWindow()
-    positionWindow()
-    win.show()
-    win.focus()
-    if (!wasVisible) triggerCloudRefresh()
+    if (!popupReady) {
+      popupShowPending = true
+      return
+    }
+    revealPopupWindow()
   } catch (err) {
     logMainError('showWindow', err)
     if (win && !win.isDestroyed()) {
@@ -1551,6 +1632,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   app.isQuitting = true
+  clearPopupIdleTimer()
   if (ingestTimer) {
     clearTimeout(ingestTimer)
     ingestTimer = null

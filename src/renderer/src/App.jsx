@@ -435,16 +435,23 @@ export default function App() {
     }
   }
 
-  // Keeps the countdown moving between snapshots. Remaining time is derived
-  // locally from each window's `end`, so a window expiring while idle flips to
-  // "no open window" on its own without another IPC round-trip.
+  // Keeps the countdown moving between snapshots while visible. Skips hidden
+  // ticks so an idle/hidden popup performs zero React renders, and catches up
+  // immediately on visibilitychange / focus.
   useEffect(() => {
     const tick = () => setNow(Date.now())
-    const h = setInterval(tick, 30000)
+    const onVisibility = () => {
+      if (!document.hidden) tick()
+    }
+    const h = setInterval(() => {
+      if (!document.hidden) tick()
+    }, 30000)
     window.addEventListener('focus', tick)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       clearInterval(h)
       window.removeEventListener('focus', tick)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [])
 

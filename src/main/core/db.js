@@ -335,6 +335,7 @@ export class UsageDb {
     this._lastIngestMutationSeq = -1
     this._lastIngestedInputRef = null
     this._lastRootBucketsSig = null
+    this._prevRootRowSigs = null
     this._attachDb(nextDb)
     this.db.run(SCHEMA)
     migrateSchema(this.db)
@@ -380,7 +381,7 @@ export class UsageDb {
     }
   }
 
-  schedulePersist(delayMs = 60000) {
+  schedulePersist(delayMs = 180000) {
     this._dirty = true
     if (this._persistTimer) return
     this._persistTimer = setTimeout(() => {
@@ -391,7 +392,7 @@ export class UsageDb {
       } catch (err) {
         console.error('deferred db persist failed:', err)
       }
-    }, Math.max(1000, Number(delayMs) || 60000))
+    }, Math.max(1000, Number(delayMs) || 180000))
     this._persistTimer.unref?.()
   }
 
@@ -430,9 +431,40 @@ export class UsageDb {
       // no existing db yet
     }
     this._mutationSeq = 1
-    this._attachDb(bytes ? new this.SQL.Database(bytes) : new this.SQL.Database())
-    this.db.run(SCHEMA)
-    migrateSchema(this.db)
+    this._prevRootRowSigs = null
+    if (bytes) {
+      try {
+        this._attachDb(new this.SQL.Database(bytes))
+        this.db.run(SCHEMA)
+        migrateSchema(this.db)
+      } catch (err) {
+        const msg = String(err?.message || err)
+        if (/not a database|malformed|corrupt/i.test(msg)) {
+          try { this.db?.close() } catch {}
+          this.db = null
+          this._rawRun = null
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+          const quarantine = `${this.dbPath}.corrupt-${stamp}`
+          try {
+            fs.renameSync(this.dbPath, quarantine)
+            console.error(`[usage-db] quarantined corrupt database to ${quarantine}: ${msg}`)
+          } catch (renameErr) {
+            console.error(`[usage-db] corrupt database detected (${msg}); quarantine rename failed:`, renameErr)
+          }
+          bytes = null
+          this.recoveredFromCorrupt = true
+          this._attachDb(new this.SQL.Database())
+          this.db.run(SCHEMA)
+          migrateSchema(this.db)
+        } else {
+          throw err
+        }
+      }
+    } else {
+      this._attachDb(new this.SQL.Database())
+      this.db.run(SCHEMA)
+      migrateSchema(this.db)
+    }
     if (bytes) {
       if (!this.hasMigration('hourly-cloud-refresh-v1')) {
         this.db.run('UPDATE cloud_sync SET sync_minutes = 60 WHERE sync_minutes < 60')
@@ -457,8 +489,31 @@ export class UsageDb {
         }
         this.markMigration('cursor-archive-gzip-v1')
       }
+      let migratedRootPartsGzip = false
+      if (!this.hasMigration('root-parts-gzip-v1')) {
+        const partRows = this.rows(
+          'SELECT hour, cli, root, model, parts_json FROM usage_root_hourly WHERE parts_json IS NOT NULL AND LENGTH(parts_json) > 512'
+        )
+        if (partRows.length) {
+          this._runTransaction(() => {
+            const uStmt = this.db.prepare(
+              'UPDATE usage_root_hourly SET parts_json = ? WHERE hour = ? AND cli = ? AND root = ? AND model = ?'
+            )
+            try {
+              for (const r of partRows) {
+                if (!r.parts_json || isCompressedArchive(r.parts_json)) continue
+                uStmt.run(sanitizeBindParams([encodeArchiveJson(r.parts_json), r.hour, r.cli, r.root, r.model]))
+                migratedRootPartsGzip = true
+              }
+            } finally {
+              try { uStmt.free() } catch {}
+            }
+          })
+        }
+        this.markMigration('root-parts-gzip-v1')
+      }
       const fl = this.rows('PRAGMA freelist_count')[0]?.freelist_count || 0
-      if (hasStaleRootRows || migratedCursorGzip || fl > 1000) {
+      if (hasStaleRootRows || migratedCursorGzip || migratedRootPartsGzip || fl > 1000) {
         this.db.run('VACUUM')
         this._lastCompactAt = Date.now()
         this.persist()
@@ -472,6 +527,9 @@ export class UsageDb {
       }
       if (!this.hasMigration('cursor-archive-gzip-v1')) {
         this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['cursor-archive-gzip-v1'])
+      }
+      if (!this.hasMigration('root-parts-gzip-v1')) {
+        this.db.run('INSERT OR IGNORE INTO applied_migrations (name) VALUES (?)', ['root-parts-gzip-v1'])
       }
     }
     return this
@@ -535,8 +593,9 @@ export class UsageDb {
     }
     const buckets = new Map() // key: hour|cli|model
     const rootBuckets = new Map() // key: hour|cli|root|model
-    for (const r of records) {
-      const hour = floorHourLocal(r.ts)
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i]
+      const hour = floorHourLocalFast(r.ts)
       const cost = r.cost != null ? r.cost : costFor(r)
       const turns = r.turns || 1
       const key = hour + '|' + r.cli + '|' + r.model
@@ -637,12 +696,15 @@ export class UsageDb {
     )
     const prevLocalMap = new Map(prevHourlyRows.map((r) => [`${r.hour}|${r.cli}|${r.model}`, r]))
     const removedKeys = new Set()
+    const removedRows = []
+    const changedBuckets = []
     const historicalCutoff = Date.now() - 6 * 24 * 3600 * 1000
     let historicalChanged = false
     let bucketsChanged = buckets.size !== prevLocalMap.size
     for (const [k, prev] of prevLocalMap.entries()) {
       if (!buckets.has(k)) {
         removedKeys.add(k)
+        removedRows.push(prev)
         bucketsChanged = true
         if (prev.hour < historicalCutoff) historicalChanged = true
       }
@@ -660,6 +722,7 @@ export class UsageDb {
         prev.turns === b.turns &&
         Math.abs((prev.cost || 0) - (b.cost || 0)) <= 1e-6
       if (!sameBucket) {
+        changedBuckets.push(b)
         bucketsChanged = true
         if (b.hour < historicalCutoff) historicalChanged = true
       }
@@ -672,9 +735,25 @@ export class UsageDb {
       this.getCloudSync()
     }
 
-    const rootBucketsSig = [...rootBuckets.values()]
-      .map((rb) => `${rb.hour}|${rb.cli}|${rb.root}|${rb.model}|${rb.total}|${rb.turns}|${rb.parts.length}`)
-      .join('\n')
+    const nextRootRowSigs = new Map()
+    for (const [rKey, rb] of rootBuckets.entries()) {
+      nextRootRowSigs.set(rKey, {
+        sig: rootBucketSignature(rb),
+        hour: rb.hour,
+        cli: rb.cli,
+        root: rb.root,
+        model: rb.model,
+      })
+    }
+    let rootChanged = !this._prevRootRowSigs || this._prevRootRowSigs.size !== nextRootRowSigs.size
+    if (!rootChanged) {
+      for (const [rKey, entry] of nextRootRowSigs.entries()) {
+        if (this._prevRootRowSigs.get(rKey)?.sig !== entry.sig) {
+          rootChanged = true
+          break
+        }
+      }
+    }
     const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
     let staleCurCloud = false
     if (curDev?.id) {
@@ -701,8 +780,8 @@ export class UsageDb {
       !historicalChanged &&
       !cursorArchiveTouched &&
       !staleCurCloud &&
+      !rootChanged &&
       this._lastIngestMutationSeq === this._mutationSeq &&
-      this._lastRootBucketsSig === rootBucketsSig &&
       this._lastIngestCurDevId === (curDev?.id || null)
     ) {
       if (persist && this._dirty) this.flushPersist()
@@ -711,80 +790,224 @@ export class UsageDb {
     }
 
     this._runTransaction(() => {
-      this.db.run('DELETE FROM usage_hourly')
-      const stmt = this.db.prepare(
-        'INSERT INTO usage_hourly (hour,cli,model,input,output,cache_read,cache_create,reasoning,total,cost,turns) VALUES (?,?,?,?,?,?,?,?,?,?,?)'
-      )
-      try {
-        for (const b of buckets.values()) {
-          stmt.run(sanitizeBindParams([b.hour, b.cli, b.model, b.input, b.output, b.cacheRead, b.cacheCreate, b.reasoning, b.total, b.cost, b.turns]))
+      // Incremental diff update on usage_hourly: only touch removed/changed
+      // rows instead of wiping & re-inserting thousands of untouched hours.
+      if (removedRows.length) {
+        const delHourly = this.db.prepare('DELETE FROM usage_hourly WHERE hour = ? AND cli = ? AND model = ?')
+        try {
+          for (const prev of removedRows) {
+            delHourly.run(sanitizeBindParams([prev.hour, prev.cli, prev.model]))
+          }
+        } finally {
+          try { delHourly.free() } catch {}
         }
-      } finally {
-        try { stmt.free() } catch {}
       }
-      this.db.run('DELETE FROM usage_root_hourly')
-      const rootStmt = this.db.prepare(
-        'INSERT INTO usage_root_hourly (hour,cli,root,model,input,output,cache_read,cache_create,reasoning,total,cost,turns,parts_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)'
-      )
-      try {
-        for (const rb of rootBuckets.values()) {
-          rootStmt.run(sanitizeBindParams([rb.hour, rb.cli, rb.root, rb.model, rb.input, rb.output, rb.cacheRead, rb.cacheCreate, rb.reasoning, rb.total, rb.cost, rb.turns, rb.parts.length ? JSON.stringify(rb.parts) : null]))
+      if (changedBuckets.length) {
+        const upHourly = this.db.prepare(
+          'INSERT OR REPLACE INTO usage_hourly (hour,cli,model,input,output,cache_read,cache_create,reasoning,total,cost,turns) VALUES (?,?,?,?,?,?,?,?,?,?,?)'
+        )
+        try {
+          for (const b of changedBuckets) {
+            upHourly.run(sanitizeBindParams([b.hour, b.cli, b.model, b.input, b.output, b.cacheRead, b.cacheCreate, b.reasoning, b.total, b.cost, b.turns]))
+          }
+        } finally {
+          try { upHourly.free() } catch {}
         }
-      } finally {
-        try { rootStmt.free() } catch {}
       }
+
+      // Incremental diff update on usage_root_hourly (with gzip-compressed
+      // parts_json) to avoid rewriting 20+ MB of JSON into WASM on every turn
+      // and eliminate SQLite freelist bloat.
+      if (this._prevRootRowSigs) {
+        const removedRootEntries = []
+        for (const [rKey, prevEntry] of this._prevRootRowSigs.entries()) {
+          if (!nextRootRowSigs.has(rKey)) removedRootEntries.push(prevEntry)
+        }
+        if (removedRootEntries.length) {
+          const delRoot = this.db.prepare(
+            'DELETE FROM usage_root_hourly WHERE hour = ? AND cli = ? AND root = ? AND model = ?'
+          )
+          try {
+            for (const prevEntry of removedRootEntries) {
+              delRoot.run(sanitizeBindParams([prevEntry.hour, prevEntry.cli, prevEntry.root, prevEntry.model]))
+            }
+          } finally {
+            try { delRoot.free() } catch {}
+          }
+        }
+        const changedRoots = []
+        for (const [rKey, entry] of nextRootRowSigs.entries()) {
+          if (this._prevRootRowSigs.get(rKey)?.sig !== entry.sig) changedRoots.push(rootBuckets.get(rKey))
+        }
+        if (changedRoots.length) {
+          const upRoot = this.db.prepare(
+            'INSERT OR REPLACE INTO usage_root_hourly (hour,cli,root,model,input,output,cache_read,cache_create,reasoning,total,cost,turns,parts_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)'
+          )
+          try {
+            for (const rb of changedRoots) {
+              upRoot.run(
+                sanitizeBindParams([
+                  rb.hour,
+                  rb.cli,
+                  rb.root,
+                  rb.model,
+                  rb.input,
+                  rb.output,
+                  rb.cacheRead,
+                  rb.cacheCreate,
+                  rb.reasoning,
+                  rb.total,
+                  rb.cost,
+                  rb.turns,
+                  encodePartsJson(rb.parts),
+                ])
+              )
+            }
+          } finally {
+            try { upRoot.free() } catch {}
+          }
+        }
+      } else {
+        // First ingest after open/reopen: diff against existing rows in DB so
+        // warm startups with unchanged history avoid rewriting the table.
+        const existingRoots = this.rows(
+          'SELECT hour, cli, root, model, input, output, cache_read, cache_create, reasoning, total, cost, turns, parts_json IS NOT NULL AS has_parts FROM usage_root_hourly'
+        )
+        const existingRootMap = new Map(existingRoots.map((r) => [`${r.hour}|${r.cli}|${r.root}|${r.model}`, r]))
+        const delRootList = []
+        for (const [rKey, er] of existingRootMap.entries()) {
+          if (!rootBuckets.has(rKey)) delRootList.push(er)
+        }
+        if (delRootList.length) {
+          const delRoot = this.db.prepare(
+            'DELETE FROM usage_root_hourly WHERE hour = ? AND cli = ? AND root = ? AND model = ?'
+          )
+          try {
+            for (const er of delRootList) {
+              delRoot.run(sanitizeBindParams([er.hour, er.cli, er.root, er.model]))
+            }
+          } finally {
+            try { delRoot.free() } catch {}
+          }
+        }
+        const upRootList = []
+        for (const [rKey, rb] of rootBuckets.entries()) {
+          const er = existingRootMap.get(rKey)
+          const wantParts = rb.parts.length > 0 ? 1 : 0
+          const sameRow =
+            er &&
+            er.input === rb.input &&
+            er.output === rb.output &&
+            er.cache_read === rb.cacheRead &&
+            er.cache_create === rb.cacheCreate &&
+            er.reasoning === rb.reasoning &&
+            er.total === rb.total &&
+            er.turns === rb.turns &&
+            Math.abs((er.cost || 0) - (rb.cost || 0)) <= 1e-6 &&
+            (er.has_parts ? 1 : 0) === wantParts
+          if (!sameRow) upRootList.push(rb)
+        }
+        if (upRootList.length) {
+          const upRoot = this.db.prepare(
+            'INSERT OR REPLACE INTO usage_root_hourly (hour,cli,root,model,input,output,cache_read,cache_create,reasoning,total,cost,turns,parts_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)'
+          )
+          try {
+            for (const rb of upRootList) {
+              upRoot.run(
+                sanitizeBindParams([
+                  rb.hour,
+                  rb.cli,
+                  rb.root,
+                  rb.model,
+                  rb.input,
+                  rb.output,
+                  rb.cacheRead,
+                  rb.cacheCreate,
+                  rb.reasoning,
+                  rb.total,
+                  rb.cost,
+                  rb.turns,
+                  encodePartsJson(rb.parts),
+                ])
+              )
+            }
+          } finally {
+            try { upRoot.free() } catch {}
+          }
+        }
+      }
+
       // Keep the current device's rows in cloud_usage_hourly in sync with local
-      // ingests so "all devices (account)" and "this device" views immediately
-      // reflect new local usage even between cloud sync passes, while retaining
-      // cloud-only historical non-LiteLLM rows (e.g. archived/backfilled rows
-      // kept by cloud anti-deletion protection on a reinstalled machine).
+      // ingests incrementally, while retaining cloud-only historical non-LiteLLM
+      // rows (e.g. archived/backfilled rows kept by cloud anti-deletion).
       if (curDev?.id) {
         const existingCurRows = this.rows(
-          'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+          'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM cloud_usage_hourly WHERE key_id = ?',
           [curDev.id]
         )
+        const existingCurMap = new Map(existingCurRows.map((er) => [`${er.hour}|${er.cli}|${er.model}`, er]))
         const earliestLocalHour = new Map()
         for (const b of buckets.values()) {
           if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
           const prev = earliestLocalHour.get(b.cli)
           if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
         }
-        const delStmt = this.db.prepare(
-          'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
-        )
-        try {
-          for (const er of existingCurRows) {
-            const fullKey = `${er.hour}|${er.cli}|${er.model}`
-            const earliest = earliestLocalHour.get(er.cli)
-            // Current-device cloud rows inside the local CLI's live span must
-            // follow local hourly totals. Older cloud-only backfill stays.
-            const staleLocalCloud =
-              ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
-              earliest !== undefined &&
-              !buckets.has(fullKey) &&
-              er.hour >= earliest
-            if (
-              er.cli.startsWith('litellm:') ||
-              prevLocalMap.has(fullKey) ||
-              buckets.has(fullKey) ||
-              this._locallyRemovedKeys?.has(fullKey) ||
-              staleLocalCloud
-            ) {
+        const delCloudList = []
+        for (const er of existingCurRows) {
+          const fullKey = `${er.hour}|${er.cli}|${er.model}`
+          if (buckets.has(fullKey)) continue
+          const earliest = earliestLocalHour.get(er.cli)
+          const staleLocalCloud =
+            ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
+            earliest !== undefined &&
+            er.hour >= earliest
+          if (
+            er.cli.startsWith('litellm:') ||
+            prevLocalMap.has(fullKey) ||
+            this._locallyRemovedKeys?.has(fullKey) ||
+            staleLocalCloud
+          ) {
+            delCloudList.push(er)
+          }
+        }
+        if (delCloudList.length) {
+          const delStmt = this.db.prepare(
+            'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
+          )
+          try {
+            for (const er of delCloudList) {
               delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
             }
+          } finally {
+            try { delStmt.free() } catch {}
           }
-        } finally {
-          try { delStmt.free() } catch {}
         }
-        const cStmt = this.db.prepare(
-          'INSERT INTO cloud_usage_hourly (key_id,hour,cli,model,input,output,cache_read,cache_create,reasoning,total,cost,turns) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
-        )
-        try {
-          for (const b of buckets.values()) {
-            cStmt.run(sanitizeBindParams([curDev.id, b.hour, b.cli, b.model, b.input, b.output, b.cacheRead, b.cacheCreate, b.reasoning, b.total, b.cost, b.turns]))
+        const upCloudList = []
+        for (const [fullKey, b] of buckets.entries()) {
+          const er = existingCurMap.get(fullKey)
+          const sameCloud =
+            er &&
+            er.input === b.input &&
+            er.output === b.output &&
+            er.cache_read === b.cacheRead &&
+            er.cache_create === b.cacheCreate &&
+            er.reasoning === b.reasoning &&
+            er.total === b.total &&
+            er.turns === b.turns &&
+            Math.abs((er.cost || 0) - (b.cost || 0)) <= 1e-6
+          if (!sameCloud) upCloudList.push(b)
+        }
+        if (upCloudList.length) {
+          const cStmt = this.db.prepare(
+            'INSERT OR REPLACE INTO cloud_usage_hourly (key_id,hour,cli,model,input,output,cache_read,cache_create,reasoning,total,cost,turns) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)'
+          )
+          try {
+            for (const b of upCloudList) {
+              cStmt.run(sanitizeBindParams([curDev.id, b.hour, b.cli, b.model, b.input, b.output, b.cacheRead, b.cacheCreate, b.reasoning, b.total, b.cost, b.turns]))
+            }
+          } finally {
+            try { cStmt.free() } catch {}
           }
-        } finally {
-          try { cStmt.free() } catch {}
         }
       }
       if (historicalChanged) {
@@ -797,7 +1020,7 @@ export class UsageDb {
     } else {
       this.schedulePersist()
     }
-    this._lastRootBucketsSig = rootBucketsSig
+    this._prevRootRowSigs = nextRootRowSigs
     this._lastIngestCurDevId = curDev?.id || null
     this._lastIngestBucketCount = buckets.size
     this._lastIngestMutationSeq = this._mutationSeq
@@ -1152,7 +1375,7 @@ export class UsageDb {
       let parts = null
       if (r.parts_json) {
         try {
-          parts = JSON.parse(r.parts_json)
+          parts = JSON.parse(decodeArchiveJson(r.parts_json))
         } catch {
           parts = null
         }
@@ -1422,10 +1645,10 @@ export class UsageDb {
     return this.rows('SELECT name FROM applied_migrations WHERE name = ?', [name]).length > 0
   }
 
-  markMigration(name) {
+  markMigration(name, { persist = true } = {}) {
     if (this.hasMigration(name)) return false
     this.db.run('INSERT INTO applied_migrations (name) VALUES (?)', [name])
-    this.persist()
+    if (persist) this.persist()
     return true
   }
 
@@ -3064,8 +3287,7 @@ function currentTzKey() {
   return _tzKey
 }
 
-export function floorHourLocal(ts) {
-  currentTzKey()
+function floorHourLocalFast(ts) {
   const q = Math.floor(ts / 900000)
   let h = _floorHourCache.get(q)
   if (h !== undefined) return h
@@ -3075,6 +3297,38 @@ export function floorHourLocal(ts) {
   if (_floorHourCache.size > 50000) _floorHourCache.clear()
   _floorHourCache.set(q, h)
   return h
+}
+
+export function floorHourLocal(ts) {
+  currentTzKey()
+  return floorHourLocalFast(ts)
+}
+
+function encodePartsJson(parts) {
+  if (!Array.isArray(parts) || !parts.length) return null
+  const raw = JSON.stringify(parts)
+  return raw.length > 512 ? encodeArchiveJson(raw) : raw
+}
+
+function fnv1aUpdate(h, str) {
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  return h
+}
+
+function rootBucketSignature(rb) {
+  let ph = 2166136261
+  for (let i = 0; i < rb.parts.length; i++) {
+    const p = rb.parts[i]
+    if (p.dedupKey) ph = fnv1aUpdate(ph, p.dedupKey)
+    ph = Math.imul(ph ^ (p.total || 0), 16777619) >>> 0
+    ph = Math.imul(ph ^ (p.turns || 1), 16777619) >>> 0
+    if (p.minTs != null) ph = Math.imul(ph ^ (p.minTs % 2147483647), 16777619) >>> 0
+    if (p.maxTs != null) ph = Math.imul(ph ^ (p.maxTs % 2147483647), 16777619) >>> 0
+  }
+  return `${rb.input}|${rb.output}|${rb.cacheRead}|${rb.cacheCreate}|${rb.reasoning}|${rb.total}|${rb.turns}|${Math.round(rb.cost * 1e6)}|${rb.parts.length}|${ph}`
 }
 
 export function floorDayLocal(ts) {
