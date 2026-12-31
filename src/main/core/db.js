@@ -535,31 +535,55 @@ export class UsageDb {
     return this
   }
 
-  // Current-device cloud rows that sit inside a local CLI's hourly span but
-  // are missing from usage_hourly. Used so a later no-op ingest still repairs
-  // the current device view after a stale account sync or parser filter change.
-  _currentDeviceCloudStale() {
-    const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
-    if (!curDev?.id) return false
-    const localRows = this.rows('SELECT hour, cli, model FROM usage_hourly')
-    const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
-    const earliestLocalHour = new Map()
-    for (const r of localRows) {
-      if (!ARCHIVED_LOCAL_CLI_SET.has(r.cli)) continue
-      const prev = earliestLocalHour.get(r.cli)
-      if (prev === undefined || r.hour < prev) earliestLocalHour.set(r.cli, r.hour)
+  // Explicit LiteLLM Settings mutations (provider deleted/disabled, queued
+  // server prune, or model hidden/renamed). Only these may prune `litellm:*`
+  // rows for the current device; all other cloud history is protected by
+  // default so the server's highest token total wins.
+  _explicitLitellmPruneState() {
+    const deletedOrDisabledClis = new Set(this._deletedLitellmClis || [])
+    for (const p of this.rows('SELECT id FROM litellm_providers WHERE enabled = 0')) {
+      if (p?.id) deletedOrDisabledClis.add('litellm:' + p.id)
     }
-    for (const er of this.rows(
-      'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
-      [curDev.id]
-    )) {
-      if (!ARCHIVED_LOCAL_CLI_SET.has(er.cli)) continue
-      const earliest = earliestLocalHour.get(er.cli)
-      if (earliest !== undefined && er.hour >= earliest && !localKeySet.has(`${er.hour}|${er.cli}|${er.model}`)) {
-        return true
+    const pendingPruneClis = new Set()
+    const cs = this.rows('SELECT pending_prune_clis FROM cloud_sync WHERE id = 1')[0]
+    if (cs?.pending_prune_clis) {
+      try {
+        const parsed = JSON.parse(cs.pending_prune_clis)
+        if (Array.isArray(parsed)) {
+          for (const c of parsed) {
+            if (typeof c === 'string' && c.startsWith('litellm:')) pendingPruneClis.add(c)
+          }
+        }
+      } catch {
+        // ignore malformed json
       }
     }
-    return false
+    const settings = this.rows('SELECT provider_id, model, visible, display_name FROM litellm_model_settings')
+    const activeVisibleDisplayNames = new Set()
+    for (const s of settings) {
+      if (s.visible !== 0) {
+        const cli = 'litellm:' + s.provider_id
+        const effName = (s.display_name && String(s.display_name).trim()) || s.model
+        activeVisibleDisplayNames.add(`${cli}|${effName}`)
+      }
+    }
+    const invalidModels = new Set()
+    for (const s of settings) {
+      const cli = 'litellm:' + s.provider_id
+      if (s.visible === 0) {
+        if (!activeVisibleDisplayNames.has(`${cli}|${s.model}`)) {
+          invalidModels.add(`${cli}|${s.model}`)
+        }
+        if (s.display_name && !activeVisibleDisplayNames.has(`${cli}|${s.display_name}`)) {
+          invalidModels.add(`${cli}|${s.display_name}`)
+        }
+      } else if (s.display_name && s.display_name !== s.model) {
+        if (!activeVisibleDisplayNames.has(`${cli}|${s.model}`)) {
+          invalidModels.add(`${cli}|${s.model}`)
+        }
+      }
+    }
+    return { deletedOrDisabledClis, pendingPruneClis, invalidModels }
   }
 
   // Rebuild the hourly table from the full record set, then persist to disk
@@ -572,8 +596,7 @@ export class UsageDb {
       this._lastIngestedRecords &&
       this._lastIngestedRecords.length === records.length &&
       this._lastIngestMutationSeq === this._mutationSeq &&
-      this._lastIngestTzKey === tzKey &&
-      !this._currentDeviceCloudStale()
+      this._lastIngestTzKey === tzKey
     ) {
       if (persist && this._dirty) this.flushPersist()
       return this._lastIngestBucketCount || 0
@@ -755,31 +778,10 @@ export class UsageDb {
       }
     }
     const curDev = this.rows('SELECT id FROM cloud_devices WHERE is_current = 1 LIMIT 1')[0]
-    let staleCurCloud = false
-    if (curDev?.id) {
-      const earliestLocalHour = new Map()
-      for (const b of buckets.values()) {
-        if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
-        const prev = earliestLocalHour.get(b.cli)
-        if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
-      }
-      for (const er of this.rows(
-        'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
-        [curDev.id]
-      )) {
-        if (!ARCHIVED_LOCAL_CLI_SET.has(er.cli)) continue
-        const earliest = earliestLocalHour.get(er.cli)
-        if (earliest !== undefined && er.hour >= earliest && !buckets.has(`${er.hour}|${er.cli}|${er.model}`)) {
-          staleCurCloud = true
-          break
-        }
-      }
-    }
     if (
       !bucketsChanged &&
       !historicalChanged &&
       !cursorArchiveTouched &&
-      !staleCurCloud &&
       !rootChanged &&
       this._lastIngestMutationSeq === this._mutationSeq &&
       this._lastIngestCurDevId === (curDev?.id || null)
@@ -938,36 +940,32 @@ export class UsageDb {
       }
 
       // Keep the current device's rows in cloud_usage_hourly in sync with local
-      // ingests incrementally, while retaining cloud-only historical non-LiteLLM
-      // rows (e.g. archived/backfilled rows kept by cloud anti-deletion).
+      // ingests using high-water-mark semantics matching tokenstat-web:
+      // - Never delete existing server-backed history for local CLIs, Cursor,
+      //   or active LiteLLM providers just because rows are absent locally.
+      // - Only prune `litellm:*` rows on explicit LiteLLM Settings mutations
+      //   (deleted/disabled provider, queued server prune, or hidden/renamed model).
+      // - On overlapping `(hour, cli, model)`, update only when local reaches a
+      //   higher token total (or equal total with >= turns), so the server's
+      //   highest token total wins by default.
       if (curDev?.id) {
         const existingCurRows = this.rows(
           'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM cloud_usage_hourly WHERE key_id = ?',
           [curDev.id]
         )
         const existingCurMap = new Map(existingCurRows.map((er) => [`${er.hour}|${er.cli}|${er.model}`, er]))
-        const earliestLocalHour = new Map()
-        for (const b of buckets.values()) {
-          if (!ARCHIVED_LOCAL_CLI_SET.has(b.cli)) continue
-          const prev = earliestLocalHour.get(b.cli)
-          if (prev === undefined || b.hour < prev) earliestLocalHour.set(b.cli, b.hour)
-        }
+        const { deletedOrDisabledClis, pendingPruneClis, invalidModels } = this._explicitLitellmPruneState()
         const delCloudList = []
         for (const er of existingCurRows) {
+          if (!er.cli.startsWith('litellm:')) continue
           const fullKey = `${er.hour}|${er.cli}|${er.model}`
-          if (buckets.has(fullKey)) continue
-          const earliest = earliestLocalHour.get(er.cli)
-          const staleLocalCloud =
-            ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
-            earliest !== undefined &&
-            er.hour >= earliest
-          if (
-            er.cli.startsWith('litellm:') ||
-            prevLocalMap.has(fullKey) ||
-            this._locallyRemovedKeys?.has(fullKey) ||
-            staleLocalCloud
-          ) {
+          const explicitDrop =
+            deletedOrDisabledClis.has(er.cli) ||
+            invalidModels.has(`${er.cli}|${er.model}`) ||
+            (pendingPruneClis.has(er.cli) && !buckets.has(fullKey))
+          if (explicitDrop) {
             delCloudList.push(er)
+            existingCurMap.delete(fullKey)
           }
         }
         if (delCloudList.length) {
@@ -984,18 +982,13 @@ export class UsageDb {
         }
         const upCloudList = []
         for (const [fullKey, b] of buckets.entries()) {
+          if (b.cli.startsWith('litellm:') && (deletedOrDisabledClis.has(b.cli) || invalidModels.has(`${b.cli}|${b.model}`))) {
+            continue
+          }
           const er = existingCurMap.get(fullKey)
-          const sameCloud =
-            er &&
-            er.input === b.input &&
-            er.output === b.output &&
-            er.cache_read === b.cacheRead &&
-            er.cache_create === b.cacheCreate &&
-            er.reasoning === b.reasoning &&
-            er.total === b.total &&
-            er.turns === b.turns &&
-            Math.abs((er.cost || 0) - (b.cost || 0)) <= 1e-6
-          if (!sameCloud) upCloudList.push(b)
+          const forceLitePrune = b.cli.startsWith('litellm:') && pendingPruneClis.has(b.cli)
+          const shouldWrite = forceLitePrune ? !sameCloudRow(er, b) : shouldLocalReplaceCloudRow(er, b)
+          if (shouldWrite) upCloudList.push(b)
         }
         if (upCloudList.length) {
           const cStmt = this.db.prepare(
@@ -1868,7 +1861,9 @@ export class UsageDb {
            ON CONFLICT(key_id, hour, cli, model) DO UPDATE SET
              input=excluded.input, output=excluded.output, cache_read=excluded.cache_read,
              cache_create=excluded.cache_create, reasoning=excluded.reasoning,
-             total=excluded.total, cost=excluded.cost, turns=excluded.turns`
+             total=excluded.total, cost=excluded.cost, turns=excluded.turns
+           WHERE excluded.total > cloud_usage_hourly.total
+              OR (excluded.total = cloud_usage_hourly.total AND excluded.turns >= cloud_usage_hourly.turns)`
         )
         try {
           for (const h of accountSync.hours) {
@@ -1892,11 +1887,17 @@ export class UsageDb {
           try { hStmt.free() } catch {}
         }
 
-        // If local usage was ingested, renamed, hidden, or deleted while
-        // /api/sync was in flight, the returned accountSync snapshot still
-        // carries the older submitted rows for this device. Reconcile the
-        // current device's row set against authoritative local data so
-        // renamed/hidden/deleted rows are removed and newer local totals win.
+        // Reconcile the current device against local usage_hourly using
+        // high-water-mark semantics (server's highest token total wins by
+        // default):
+        // - Preserve every server-backed historical row (including rows pruned
+        //   off local disk or LiteLLM archive days beyond the 35-day proxy window).
+        // - Drop obsolete `litellm:*` rows ONLY on explicit LiteLLM Settings
+        //   mutations (deleted/disabled provider, queued server prune, or
+        //   hidden/renamed model).
+        // - Merge local rows only when local has a higher token total (or equal
+        //   total with >= turns), so mid-flight local growth is preserved while
+        //   partial/rebuilt local data never shrinks higher server totals.
         const curDev = accountSync.devices.find(
           (d) => d && d.id && (d.isCurrent || (accountSync.currentKeyId && d.id === accountSync.currentKeyId))
         )
@@ -1905,63 +1906,56 @@ export class UsageDb {
             'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM usage_hourly'
           )
           const localKeySet = new Set(localRows.map((r) => `${r.hour}|${r.cli}|${r.model}`))
-          const earliestLocalHour = new Map()
-          for (const r of localRows) {
-            if (!ARCHIVED_LOCAL_CLI_SET.has(r.cli)) continue
-            const prev = earliestLocalHour.get(r.cli)
-            if (prev === undefined || r.hour < prev) earliestLocalHour.set(r.cli, r.hour)
-          }
           const existingCurRows = this.rows(
-            'SELECT hour, cli, model FROM cloud_usage_hourly WHERE key_id = ?',
+            'SELECT hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns FROM cloud_usage_hourly WHERE key_id = ?',
             [curDev.id]
           )
-          const invalidLitellmModels = new Set()
-          for (const s of this.rows('SELECT provider_id, model, visible, display_name FROM litellm_model_settings')) {
-            const cli = 'litellm:' + s.provider_id
-            if (s.visible === 0) {
-              invalidLitellmModels.add(`${cli}|${s.model}`)
-              if (s.display_name) invalidLitellmModels.add(`${cli}|${s.display_name}`)
-            } else if (s.display_name && s.display_name !== s.model) {
-              invalidLitellmModels.add(`${cli}|${s.model}`)
+          const existingCurMap = new Map(existingCurRows.map((er) => [`${er.hour}|${er.cli}|${er.model}`, er]))
+          const { deletedOrDisabledClis, pendingPruneClis, invalidModels } = this._explicitLitellmPruneState()
+          const delCloudList = []
+          for (const er of existingCurRows) {
+            if (!er.cli.startsWith('litellm:')) continue
+            const fullKey = `${er.hour}|${er.cli}|${er.model}`
+            const explicitDrop =
+              deletedOrDisabledClis.has(er.cli) ||
+              invalidModels.has(`${er.cli}|${er.model}`) ||
+              (pendingPruneClis.has(er.cli) && !localKeySet.has(fullKey))
+            if (explicitDrop) {
+              delCloudList.push(er)
+              existingCurMap.delete(fullKey)
             }
           }
-          const delStmt = this.db.prepare(
-            'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
-          )
-          try {
-            for (const er of existingCurRows) {
-              const fullKey = `${er.hour}|${er.cli}|${er.model}`
-              const isLite = er.cli.startsWith('litellm:')
-              const earliest = earliestLocalHour.get(er.cli)
-              const staleLocalCloud =
-                ARCHIVED_LOCAL_CLI_SET.has(er.cli) &&
-                earliest !== undefined &&
-                !localKeySet.has(fullKey) &&
-                er.hour >= earliest
-              const shouldDrop =
-                localKeySet.has(fullKey) ||
-                this._locallyRemovedKeys?.has(fullKey) ||
-                staleLocalCloud ||
-                (isLite &&
-                  (localRows.length > 0 ||
-                    opts?.authoritativeLocal ||
-                    this._deletedLitellmClis?.has(er.cli) ||
-                    invalidLitellmModels.has(`${er.cli}|${er.model}`)))
-              if (shouldDrop) {
+          if (delCloudList.length) {
+            const delStmt = this.db.prepare(
+              'DELETE FROM cloud_usage_hourly WHERE key_id = ? AND hour = ? AND cli = ? AND model = ?'
+            )
+            try {
+              for (const er of delCloudList) {
                 delStmt.run(sanitizeBindParams([curDev.id, er.hour, er.cli, er.model]))
               }
+            } finally {
+              try { delStmt.free() } catch {}
             }
-          } finally {
-            try { delStmt.free() } catch {}
           }
-          if (localRows.length) {
+          const upCloudList = []
+          for (const r of localRows) {
+            if (r.cli.startsWith('litellm:') && (deletedOrDisabledClis.has(r.cli) || invalidModels.has(`${r.cli}|${r.model}`))) {
+              continue
+            }
+            const fullKey = `${r.hour}|${r.cli}|${r.model}`
+            const er = existingCurMap.get(fullKey)
+            const forceLitePrune = r.cli.startsWith('litellm:') && pendingPruneClis.has(r.cli)
+            const shouldWrite = forceLitePrune ? !sameCloudRow(er, r) : shouldLocalReplaceCloudRow(er, r)
+            if (shouldWrite) upCloudList.push(r)
+          }
+          if (upCloudList.length) {
             const lStmt = this.db.prepare(
-              `INSERT INTO cloud_usage_hourly
+              `INSERT OR REPLACE INTO cloud_usage_hourly
                  (key_id, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`
             )
             try {
-              for (const r of localRows) {
+              for (const r of upCloudList) {
                 lStmt.run(sanitizeBindParams([
                   curDev.id,
                   r.hour,
@@ -2683,11 +2677,58 @@ export class UsageDb {
 
     if (curDev?.id && eff === curDev.id) {
       if (!local.length) return cacheAndReturn(this.cloudFilteredRows(eff).map((r) => toCloudRec(r)))
-      const coveredHours = new Set(local.map((r) => `${floorHourLocal(r.ts)}|${r.cli}|${r.model}`))
-      const extraCloud = this.cloudFilteredRows(eff)
-        .filter((r) => !coveredHours.has(`${r.hour}|${r.cli}|${r.model}`))
-        .map((r) => toCloudRec(r))
-      return cacheAndReturn([...local, ...extraCloud])
+      const localByBucket = new Map()
+      for (const r of local) {
+        const k = `${floorHourLocal(r.ts)}|${r.cli}|${r.model}`
+        let b = localByBucket.get(k)
+        if (!b) {
+          b = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, cost: 0, turns: 0, hasAlias: false }
+          localByBucket.set(k, b)
+        }
+        b.input += r.input || 0
+        b.output += r.output || 0
+        b.cacheRead += r.cacheRead || 0
+        b.cacheCreate += r.cacheCreate || 0
+        b.reasoning += r.reasoning || 0
+        b.total += r.total || 0
+        b.cost += r.cost != null ? r.cost : costFor(r)
+        b.turns += r.turns || 1
+        if (typeof r.cli === 'string' && r.cli.startsWith('litellm:') && r.project && r.project !== r.cli) {
+          b.hasAlias = true
+        }
+      }
+      const replaceBuckets = new Set()
+      const extraCloud = []
+      for (const r of this.cloudFilteredRows(eff)) {
+        const k = `${r.hour}|${r.cli}|${r.model}`
+        const loc = localByBucket.get(k)
+        if (!loc) {
+          extraCloud.push(toCloudRec(r))
+        } else if ((r.total || 0) > loc.total) {
+          if (!loc.hasAlias) {
+            replaceBuckets.add(k)
+            extraCloud.push(toCloudRec(r))
+          } else {
+            extraCloud.push(
+              toCloudRec({
+                ...r,
+                input: Math.max(0, (r.input || 0) - loc.input),
+                output: Math.max(0, (r.output || 0) - loc.output),
+                cache_read: Math.max(0, (r.cache_read || 0) - loc.cacheRead),
+                cache_create: Math.max(0, (r.cache_create || 0) - loc.cacheCreate),
+                reasoning: Math.max(0, (r.reasoning || 0) - loc.reasoning),
+                total: (r.total || 0) - loc.total,
+                cost: Math.max(0, (r.cost || 0) - loc.cost),
+                turns: Math.max(1, (r.turns || 1) - loc.turns),
+              })
+            )
+          }
+        }
+      }
+      const kept = replaceBuckets.size
+        ? local.filter((r) => !replaceBuckets.has(`${floorHourLocal(r.ts)}|${r.cli}|${r.model}`))
+        : local
+      return cacheAndReturn([...kept, ...extraCloud])
     }
 
     if (eff === 'account') {
@@ -2719,16 +2760,34 @@ export class UsageDb {
       const rawModelFor = (idKey, model, rawModel = null) =>
         rawModel || rawByIdDisplay.get(`${idKey}|${model}`) || model
 
-      const keptLocal = []
+      const addLocalBucket = (map, key, rec, hasAlias = false) => {
+        let b = map.get(key)
+        if (!b) {
+          b = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, cost: 0, turns: 0, hasAlias: false }
+          map.set(key, b)
+        }
+        b.input += rec.input || 0
+        b.output += rec.output || 0
+        b.cacheRead += rec.cacheRead || 0
+        b.cacheCreate += rec.cacheCreate || 0
+        b.reasoning += rec.reasoning || 0
+        b.total += rec.total || 0
+        b.cost += rec.cost != null ? rec.cost : costFor(rec)
+        b.turns += rec.turns || 1
+        if (hasAlias) b.hasAlias = true
+      }
+
+      const keptLocal = [] // { rec, replaceKind, replaceKey }
       const pendingAliasLocal = []
-      const localCoveredServerDevIds = new Set()
-      const localCoveredCursorHours = new Set()
-      const localCoveredCurDevHours = new Set()
+      const localCurDevBuckets = new Map() // hour|cli|model
+      const localCursorBuckets = new Map() // idKey|curKeyId|hour|model
+      const localLitellmBuckets = new Map() // idKey|curKeyId|hour|rawModel
       for (const r of local) {
         const rHour = floorHourLocal(r.ts)
         if (!isServerSourceCli(r.cli)) {
-          keptLocal.push(r)
-          localCoveredCurDevHours.add(`${rHour}|${r.cli}|${r.model}`)
+          const k = `${rHour}|${r.cli}|${r.model}`
+          keptLocal.push({ rec: r, replaceKind: 'local', replaceKey: k })
+          addLocalBucket(localCurDevBuckets, k, r, false)
           continue
         }
         const idKey = owners.identityFor(curKeyId || 'local', r.cli)
@@ -2749,12 +2808,17 @@ export class UsageDb {
             project: r.project === r.cli ? canonCli : r.project,
           }
           if (curOwns) {
-            keptLocal.push(normalizedRec)
-            if (curKeyId) {
-              if (r.cli === 'cursor') localCoveredCursorHours.add(`${idKey}|${curKeyId}|${rHour}`)
-              else localCoveredServerDevIds.add(`${idKey}|${curKeyId}`)
+            if (curKeyId && r.cli === 'cursor') {
+              const ck = `${idKey}|${curKeyId}|${rHour}|${r.model}`
+              keptLocal.push({ rec: normalizedRec, replaceKind: 'cursor', replaceKey: ck })
+              addLocalBucket(localCursorBuckets, ck, normalizedRec, false)
+            } else if (curKeyId && r.cli.startsWith('litellm:')) {
+              const lk = `${idKey}|${curKeyId}|${rHour}|${rawM}`
+              keptLocal.push({ rec: normalizedRec, replaceKind: 'litellm', replaceKey: lk })
+              addLocalBucket(localLitellmBuckets, lk, normalizedRec, hasAlias)
+            } else {
+              keptLocal.push({ rec: normalizedRec, replaceKind: null, replaceKey: null })
             }
-            localCoveredCurDevHours.add(`${rHour}|${r.cli}|${r.model}`)
           } else {
             const dk = `${serverSourceBucketMs(rHour)}|${canonCli}|${rawM}`
             pendingAliasLocal.push({ rec: normalizedRec, deductKey: dk })
@@ -2762,6 +2826,9 @@ export class UsageDb {
         }
       }
 
+      const replaceCurDevLocal = new Set()
+      const replaceCurCursorLocal = new Set()
+      const replaceCurLitellmLocal = new Set()
       const rawCloud = this.rows(
         `SELECT key_id, hour, cli, model, input, output, cache_read, cache_create, reasoning, total, cost, turns
          FROM cloud_usage_hourly ORDER BY hour`
@@ -2770,20 +2837,55 @@ export class UsageDb {
       const bucketsByDeductKey = new Map()
       for (const r of rawCloud) {
         if (!keepCloudRow(r, 'account', owners)) continue
+        const idKey = isServerSourceCli(r.cli) ? owners.identityFor(r.key_id, r.cli) : r.cli
+        const rawM = isServerSourceCli(r.cli) ? rawModelFor(idKey, r.model) : r.model
+        let rowInput = r.input || 0
+        let rowOutput = r.output || 0
+        let rowCacheRead = r.cache_read || 0
+        let rowCacheCreate = r.cache_create || 0
+        let rowReasoning = r.reasoning || 0
+        let rowTotal = r.total || 0
+        let rowCost = r.cost || 0
+        let rowTurns = r.turns || 0
         if (isServerSourceCli(r.cli)) {
-          const idKey = owners.identityFor(r.key_id, r.cli)
-          if (r.cli === 'cursor') {
-            if (localCoveredCursorHours.has(`${idKey}|${r.key_id}|${r.hour}`)) continue
-          } else if (localCoveredServerDevIds.has(`${idKey}|${r.key_id}`)) {
-            continue
+          if (curKeyId && r.key_id === curKeyId) {
+            if (r.cli === 'cursor') {
+              const ck = `${idKey}|${r.key_id}|${r.hour}|${r.model}`
+              const loc = localCursorBuckets.get(ck)
+              if (loc) {
+                if (rowTotal <= loc.total) continue
+                replaceCurCursorLocal.add(ck)
+              }
+            } else {
+              const lk = `${idKey}|${r.key_id}|${r.hour}|${rawM}`
+              const loc = localLitellmBuckets.get(lk)
+              if (loc) {
+                if (rowTotal <= loc.total) continue
+                if (!loc.hasAlias) {
+                  replaceCurLitellmLocal.add(lk)
+                } else {
+                  rowInput = Math.max(0, rowInput - loc.input)
+                  rowOutput = Math.max(0, rowOutput - loc.output)
+                  rowCacheRead = Math.max(0, rowCacheRead - loc.cacheRead)
+                  rowCacheCreate = Math.max(0, rowCacheCreate - loc.cacheCreate)
+                  rowReasoning = Math.max(0, rowReasoning - loc.reasoning)
+                  rowTotal = rowTotal - loc.total
+                  rowCost = Math.max(0, rowCost - loc.cost)
+                  rowTurns = Math.max(1, rowTurns - loc.turns)
+                }
+              }
+            }
           }
         } else if (curKeyId && r.key_id === curKeyId) {
-          if (localCoveredCurDevHours.has(`${r.hour}|${r.cli}|${r.model}`)) continue
+          const lk = `${r.hour}|${r.cli}|${r.model}`
+          const loc = localCurDevBuckets.get(lk)
+          if (loc) {
+            if (rowTotal <= loc.total) continue
+            replaceCurDevLocal.add(lk)
+          }
         }
-        const idKey = isServerSourceCli(r.cli) ? owners.identityFor(r.key_id, r.cli) : r.cli
         const cli = owners.canonicalCliFor ? owners.canonicalCliFor(r.key_id, r.cli) : r.cli
         const eqClis = owners.equivalentClisFor ? owners.equivalentClisFor(r.key_id, r.cli) : [cli]
-        const rawM = isServerSourceCli(r.cli) ? rawModelFor(idKey, r.model) : r.model
         const dispM = isServerSourceCli(r.cli) ? (displayByIdRaw.get(`${idKey}|${rawM}`) || r.model) : r.model
         const deductKey = isServerSourceCli(r.cli)
           ? `${serverSourceBucketMs(r.hour)}|${cli}|${rawM}`
@@ -2817,14 +2919,22 @@ export class UsageDb {
         } else {
           for (const c of eqClis) b.cliAliases.add(c)
         }
-        b.input += r.input || 0
-        b.output += r.output || 0
-        b.cache_read += r.cache_read || 0
-        b.cache_create += r.cache_create || 0
-        b.reasoning += r.reasoning || 0
-        b.total += r.total || 0
-        b.cost += r.cost || 0
-        b.turns += r.turns || 0
+        b.input += rowInput
+        b.output += rowOutput
+        b.cache_read += rowCacheRead
+        b.cache_create += rowCacheCreate
+        b.reasoning += rowReasoning
+        b.total += rowTotal
+        b.cost += rowCost
+        b.turns += rowTurns
+      }
+
+      const finalLocal = []
+      for (const item of keptLocal) {
+        if (item.replaceKind === 'local' && replaceCurDevLocal.has(item.replaceKey)) continue
+        if (item.replaceKind === 'cursor' && replaceCurCursorLocal.has(item.replaceKey)) continue
+        if (item.replaceKind === 'litellm' && replaceCurLitellmLocal.has(item.replaceKey)) continue
+        finalLocal.push(item.rec)
       }
 
       for (const { rec, deductKey } of pendingAliasLocal) {
@@ -2854,7 +2964,7 @@ export class UsageDb {
         const cost = takeFromBuckets('cost', recCost || 0)
         const turns = takeFromBuckets('turns', rec.turns || 1)
         if (total > 0 || cost > 0) {
-          keptLocal.push({
+          finalLocal.push({
             ...rec,
             input,
             output,
@@ -2875,7 +2985,7 @@ export class UsageDb {
         }
       }
 
-      return cacheAndReturn([...keptLocal, ...cloudRecs])
+      return cacheAndReturn([...finalLocal, ...cloudRecs])
     }
 
     return cacheAndReturn(this.cloudFilteredRows(eff).map((r) => toCloudRec(r)))
@@ -3432,6 +3542,38 @@ function deterministicLitellmId(baseUrl) {
   if (!normUrl) return crypto.randomUUID()
   const h = crypto.createHash('sha256').update('litellm-provider:' + normUrl).digest('hex')
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
+}
+
+function sameCloudRow(er, loc) {
+  if (!er) return false
+  const locCacheRead = loc.cacheRead ?? loc.cache_read ?? 0
+  const locCacheCreate = loc.cacheCreate ?? loc.cache_create ?? 0
+  return (
+    er.input === (loc.input || 0) &&
+    er.output === (loc.output || 0) &&
+    er.cache_read === locCacheRead &&
+    er.cache_create === locCacheCreate &&
+    er.reasoning === (loc.reasoning || 0) &&
+    er.total === (loc.total || 0) &&
+    er.turns === (loc.turns || 0) &&
+    Math.abs((er.cost || 0) - (loc.cost || 0)) <= 1e-6
+  )
+}
+
+// High-water-mark check mirroring tokenstat-web/src/lib/sync.js: local usage
+// updates a cloud row only when local has strictly more tokens, or equal tokens
+// with >= turns and changed breakdown/cost. Higher server totals win by default.
+function shouldLocalReplaceCloudRow(er, loc) {
+  if (!er) return true
+  const locTotal = Number(loc.total) || 0
+  const erTotal = Number(er.total) || 0
+  if (locTotal > erTotal) return true
+  if (locTotal < erTotal) return false
+  const locTurns = Number(loc.turns) || 0
+  const erTurns = Number(er.turns) || 0
+  if (locTurns > erTurns) return true
+  if (locTurns < erTurns) return false
+  return !sameCloudRow(er, loc)
 }
 
 function isServerSourceCli(cli) {
