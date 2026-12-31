@@ -14,6 +14,37 @@ const MAX_WAL_BYTES = 256 * 1024 * 1024
 const MAX_BTREE_PAGES = 100000
 const MAX_OVERFLOW_HOPS = 4096
 const PAGE_CACHE_LIMIT = 128
+const WAL_INDEX_CACHE_LIMIT = 64
+const WAL_CHUNK_TARGET_BYTES = 256 * 1024
+
+// Bounded LRU of lightweight WAL frame indexes (zero page bytes retained in RAM):
+//   walPath -> { headerHex, pageSize, bigEndian, salt1, salt2, walSize, walMtimeMs,
+//                walCtimeMs, committedEndOffset, s0, s1, lastFrameHdrHex,
+//                dbSizePages, pageOffsets: Map<pgno, frameDataOffset> }
+// Allows incremental scanning of only newly appended WAL frames instead of
+// re-reading and re-checksumming an entire 8+ MB -wal file on every write.
+const walIndexCache = new Map()
+
+function getCachedWalIndex(walPath) {
+  const entry = walIndexCache.get(walPath)
+  if (!entry) return null
+  walIndexCache.delete(walPath)
+  walIndexCache.set(walPath, entry)
+  return entry
+}
+
+function setCachedWalIndex(walPath, entry) {
+  if (!entry) {
+    walIndexCache.delete(walPath)
+    return
+  }
+  if (walIndexCache.has(walPath)) walIndexCache.delete(walPath)
+  else if (walIndexCache.size >= WAL_INDEX_CACHE_LIMIT) {
+    const oldest = walIndexCache.keys().next().value
+    if (oldest !== undefined) walIndexCache.delete(oldest)
+  }
+  walIndexCache.set(walPath, entry)
+}
 
 function readVarint(buf, off) {
   let val = 0n
@@ -40,73 +71,202 @@ function sqliteSerialLen(serialType) {
   return -1
 }
 
-function walChecksum(buf, start, end, bigEndian, s0, s1) {
-  let a = s0 >>> 0
-  let b = s1 >>> 0
-  for (let off = start; off + 8 <= end; off += 8) {
-    const x0 = bigEndian ? buf.readUInt32BE(off) : buf.readUInt32LE(off)
-    const x1 = bigEndian ? buf.readUInt32BE(off + 4) : buf.readUInt32LE(off + 4)
-    a = (a + x0 + b) >>> 0
-    b = (b + x1 + a) >>> 0
+function walChecksumUpdate(buf, start, end, bigEndian, state) {
+  let a = state.s0 >>> 0
+  let b = state.s1 >>> 0
+  if (bigEndian) {
+    for (let off = start; off + 8 <= end; off += 8) {
+      a = (a + buf.readUInt32BE(off) + b) >>> 0
+      b = (b + buf.readUInt32BE(off + 4) + a) >>> 0
+    }
+  } else {
+    for (let off = start; off + 8 <= end; off += 8) {
+      a = (a + buf.readUInt32LE(off) + b) >>> 0
+      b = (b + buf.readUInt32LE(off + 4) + a) >>> 0
+    }
   }
-  return [a, b]
+  state.s0 = a
+  state.s1 = b
 }
 
-// Parse committed WAL frames into a Map<pgno, Buffer> plus committed DB page count.
-// Returns { pages, dbSizePages } or null if WAL is malformed/oversized (caller
-// should fall back to sql.js).
-async function readCommittedWal(walPath, expectedPageSize) {
-  const pages = new Map()
+async function readExact(handle, buf, offset, length) {
+  let got = 0
+  while (got < length) {
+    const { bytesRead } = await handle.read(buf, got, length - got, offset + got)
+    if (!bytesRead) break
+    got += bytesRead
+  }
+  return got
+}
+
+// Index committed WAL frames into a Map<pgno, frameDataOffset> plus committed DB
+// page count without retaining page bytes in RAM. Reuses a previously validated
+// committed prefix when the WAL only appended new frames (same salt1/salt2 and
+// matching last committed frame header). Returns { handle, pageOffsets,
+// dbSizePages, nextCacheEntry } or null if WAL is malformed/oversized.
+async function openCommittedWalIndex(walPath, expectedPageSize) {
   let stat
   try {
     stat = await fsp.stat(walPath)
   } catch (err) {
-    if (err.code === 'ENOENT') return { pages, dbSizePages: null }
+    if (err.code === 'ENOENT') return { handle: null, pageOffsets: new Map(), dbSizePages: null, nextCacheEntry: null }
     return null
   }
-  if (!stat.isFile()) return { pages, dbSizePages: null }
-  if (stat.size === 0) return { pages, dbSizePages: null }
+  if (!stat.isFile() || stat.size === 0) {
+    return { handle: null, pageOffsets: new Map(), dbSizePages: null, nextCacheEntry: null }
+  }
   if (stat.size < 32 || stat.size > MAX_WAL_BYTES) return null
-  let wbuf
+
+  let walHandle
   try {
-    wbuf = await fsp.readFile(walPath)
+    walHandle = await fsp.open(walPath, 'r')
   } catch {
     return null
   }
-  if (wbuf.length < 32) return { pages, dbSizePages: null }
-  const magic = wbuf.readUInt32BE(0)
-  if (magic !== WAL_MAGIC_LE && magic !== WAL_MAGIC_BE) return null
-  const bigEndian = magic === WAL_MAGIC_BE
-  const walPageSize = wbuf.readUInt32BE(8)
-  if (walPageSize !== expectedPageSize) return null
-  const salt1 = wbuf.readUInt32BE(16)
-  const salt2 = wbuf.readUInt32BE(20)
-  const [hc0, hc1] = walChecksum(wbuf, 0, 24, bigEndian, 0, 0)
-  if (hc0 !== wbuf.readUInt32BE(24) || hc1 !== wbuf.readUInt32BE(28)) return null
 
-  const frameSize = 24 + walPageSize
-  let s0 = hc0
-  let s1 = hc1
-  let pending = new Map()
-  let dbSizePages = null
-  for (let off = 32; off + frameSize <= wbuf.length; off += frameSize) {
-    const fSalt1 = wbuf.readUInt32BE(off + 8)
-    const fSalt2 = wbuf.readUInt32BE(off + 12)
-    if (fSalt1 !== salt1 || fSalt2 !== salt2) break
-    ;[s0, s1] = walChecksum(wbuf, off, off + 8, bigEndian, s0, s1)
-    ;[s0, s1] = walChecksum(wbuf, off + 24, off + frameSize, bigEndian, s0, s1)
-    if (s0 !== wbuf.readUInt32BE(off + 16) || s1 !== wbuf.readUInt32BE(off + 20)) break
-    const pgno = wbuf.readUInt32BE(off)
-    if (pgno === 0) break
-    const dbSizeAfterCommit = wbuf.readUInt32BE(off + 4)
-    pending.set(pgno, Buffer.from(wbuf.subarray(off + 24, off + frameSize)))
-    if (dbSizeAfterCommit > 0) {
-      for (const [p, data] of pending) pages.set(p, data)
-      pending = new Map()
-      dbSizePages = dbSizeAfterCommit
+  try {
+    const hdr = Buffer.allocUnsafe(32)
+    if ((await readExact(walHandle, hdr, 0, 32)) < 32) {
+      await walHandle.close()
+      return { handle: null, pageOffsets: new Map(), dbSizePages: null, nextCacheEntry: null }
     }
+    const magic = hdr.readUInt32BE(0)
+    if (magic !== WAL_MAGIC_LE && magic !== WAL_MAGIC_BE) {
+      await walHandle.close()
+      return null
+    }
+    const bigEndian = magic === WAL_MAGIC_BE
+    const walPageSize = hdr.readUInt32BE(8)
+    if (walPageSize !== expectedPageSize) {
+      await walHandle.close()
+      return null
+    }
+    const salt1 = hdr.readUInt32BE(16)
+    const salt2 = hdr.readUInt32BE(20)
+    const cs = { s0: 0, s1: 0 }
+    walChecksumUpdate(hdr, 0, 24, bigEndian, cs)
+    if (cs.s0 !== hdr.readUInt32BE(24) || cs.s1 !== hdr.readUInt32BE(28)) {
+      await walHandle.close()
+      return null
+    }
+
+    const headerHex = hdr.toString('hex')
+    const frameSize = 24 + walPageSize
+    let startOffset = 32
+    let pageOffsets = new Map()
+    let dbSizePages = null
+    let committedEndOffset = 32
+    let committedS0 = cs.s0
+    let committedS1 = cs.s1
+    let lastFrameHdrHex = ''
+
+    const prev = getCachedWalIndex(walPath)
+    if (
+      prev &&
+      prev.headerHex === headerHex &&
+      prev.pageSize === walPageSize &&
+      prev.bigEndian === bigEndian &&
+      prev.committedEndOffset > 32 &&
+      stat.size >= prev.committedEndOffset &&
+      // Reuse prefix when WAL grew (normal append) or stat is identical; on
+      // same-or-smaller size with moved mtime, rescan from 32 defensively.
+      (stat.size > prev.committedEndOffset ||
+        (stat.size === prev.walSize && stat.mtimeMs === prev.walMtimeMs && stat.ctimeMs === prev.walCtimeMs))
+    ) {
+      const checkHdr = Buffer.allocUnsafe(24)
+      const got = await readExact(walHandle, checkHdr, prev.committedEndOffset - frameSize, 24)
+      if (got === 24 && checkHdr.toString('hex') === prev.lastFrameHdrHex) {
+        pageOffsets = new Map(prev.pageOffsets)
+        dbSizePages = prev.dbSizePages
+        committedEndOffset = prev.committedEndOffset
+        committedS0 = prev.s0
+        committedS1 = prev.s1
+        lastFrameHdrHex = prev.lastFrameHdrHex
+        cs.s0 = prev.s0
+        cs.s1 = prev.s1
+        startOffset = prev.committedEndOffset
+      }
+    }
+
+    // Fast path: nothing new after committedEndOffset and WAL unchanged.
+    const framesPerChunk = Math.max(1, Math.floor(WAL_CHUNK_TARGET_BYTES / frameSize))
+    const chunkBytes = framesPerChunk * frameSize
+    let pending = new Map()
+    let fileOff = startOffset
+    if (fileOff + frameSize <= stat.size) {
+      const chunkBuf = Buffer.allocUnsafe(Math.min(chunkBytes, stat.size - fileOff))
+      let stopped = false
+      while (!stopped && fileOff + frameSize <= stat.size) {
+        const want = Math.min(chunkBuf.length, Math.floor((stat.size - fileOff) / frameSize) * frameSize)
+        if (want < frameSize) break
+        const got = await readExact(walHandle, chunkBuf, fileOff, want)
+        const availFrames = Math.floor(got / frameSize)
+        if (availFrames === 0) break
+        for (let f = 0; f < availFrames; f++) {
+          const off = f * frameSize
+          const fSalt1 = chunkBuf.readUInt32BE(off + 8)
+          const fSalt2 = chunkBuf.readUInt32BE(off + 12)
+          if (fSalt1 !== salt1 || fSalt2 !== salt2) {
+            stopped = true
+            break
+          }
+          walChecksumUpdate(chunkBuf, off, off + 8, bigEndian, cs)
+          walChecksumUpdate(chunkBuf, off + 24, off + frameSize, bigEndian, cs)
+          if (cs.s0 !== chunkBuf.readUInt32BE(off + 16) || cs.s1 !== chunkBuf.readUInt32BE(off + 20)) {
+            stopped = true
+            break
+          }
+          const pgno = chunkBuf.readUInt32BE(off)
+          if (pgno === 0) {
+            stopped = true
+            break
+          }
+          const dbSizeAfterCommit = chunkBuf.readUInt32BE(off + 4)
+          const frameFileOff = fileOff + off
+          pending.set(pgno, frameFileOff + 24)
+          if (dbSizeAfterCommit > 0) {
+            for (const [p, dataOff] of pending) pageOffsets.set(p, dataOff)
+            pending = new Map()
+            dbSizePages = dbSizeAfterCommit
+            committedEndOffset = frameFileOff + frameSize
+            committedS0 = cs.s0
+            committedS1 = cs.s1
+            lastFrameHdrHex = chunkBuf.subarray(off, off + 24).toString('hex')
+          }
+        }
+        fileOff += availFrames * frameSize
+      }
+    }
+
+    const nextCacheEntry =
+      committedEndOffset > 32
+        ? {
+            headerHex,
+            pageSize: walPageSize,
+            bigEndian,
+            salt1,
+            salt2,
+            walSize: stat.size,
+            walMtimeMs: stat.mtimeMs,
+            walCtimeMs: stat.ctimeMs,
+            committedEndOffset,
+            s0: committedS0,
+            s1: committedS1,
+            lastFrameHdrHex,
+            dbSizePages,
+            pageOffsets,
+          }
+        : null
+
+    if (pageOffsets.size === 0) {
+      await walHandle.close()
+      return { handle: null, pageOffsets, dbSizePages, nextCacheEntry }
+    }
+    return { handle: walHandle, pageOffsets, dbSizePages, nextCacheEntry }
+  } catch {
+    await walHandle.close().catch(() => {})
+    return null
   }
-  return { pages, dbSizePages }
 }
 
 // Parse column values [0..maxCol] from a SQLite record payload (or all columns
@@ -299,6 +459,8 @@ export async function withSqliteBtreeReader(file, fn) {
 
     let result
     let fallback = false
+    let walHandle = null
+    let walNextCacheEntry = undefined
     try {
       const stat = await handle.stat()
       if (!stat.isFile() || stat.size < 100) {
@@ -321,23 +483,35 @@ export async function withSqliteBtreeReader(file, fn) {
       const textEncoding = hdr.readUInt32BE(56)
       if (textEncoding !== 1) return { ok: false, reason: 'non-utf8' }
 
-      const wal = before[1] ? await readCommittedWal(file + '-wal', pageSize) : { pages: new Map(), dbSizePages: null }
+      const walPath = file + '-wal'
+      const wal = before[1]
+        ? await openCommittedWalIndex(walPath, pageSize)
+        : { handle: null, pageOffsets: new Map(), dbSizePages: null, nextCacheEntry: null }
       if (!wal) return { ok: false, reason: 'wal-fallback' }
+      walHandle = wal.handle
+      walNextCacheEntry = wal.nextCacheEntry
 
-      const walPages = wal.pages
+      const walPageOffsets = wal.pageOffsets
       const maxPagesFromFile = Math.floor(stat.size / pageSize)
       const totalPages = wal.dbSizePages != null ? wal.dbSizePages : maxPagesFromFile
       const pageCache = new Map()
 
       const readPage = async (pgno) => {
         if (pgno < 1 || pgno > totalPages) return null
-        if (walPages.has(pgno)) return walPages.get(pgno)
         if (pageCache.has(pgno)) return pageCache.get(pgno)
+        const walDataOff = walPageOffsets.get(pgno)
+        if (walDataOff !== undefined) {
+          if (!walHandle) return null
+          const buf = Buffer.allocUnsafe(pageSize)
+          if ((await readExact(walHandle, buf, walDataOff, pageSize)) < pageSize) return null
+          if (pageCache.size >= PAGE_CACHE_LIMIT) pageCache.clear()
+          pageCache.set(pgno, buf)
+          return buf
+        }
         const offset = (pgno - 1) * pageSize
         if (offset + pageSize > stat.size) return null
         const buf = Buffer.allocUnsafe(pageSize)
-        const r = await handle.read(buf, 0, pageSize, offset)
-        if (r.bytesRead < pageSize) return null
+        if ((await readExact(handle, buf, offset, pageSize)) < pageSize) return null
         if (pageCache.size >= PAGE_CACHE_LIMIT) pageCache.clear()
         pageCache.set(pgno, buf)
         return buf
@@ -396,9 +570,10 @@ export async function withSqliteBtreeReader(file, fn) {
         return Buffer.concat(chunks)
       }
 
-      // Walk a table B-tree in ascending rowid order (matching ORDER BY <rowid-pk>).
-      // Calls onRow(rowid, vals). Returning true stops traversal early (for LIMIT 1).
-      const scanTable = async (rootPgno, onRow, { maxCol = Infinity } = {}) => {
+      // Walk a table B-tree in ascending (or descending with `reverse: true`)
+      // rowid order, optionally pruning subtrees/rows with rowid < `minRowid`.
+      // Calls onRow(rowid, vals). Returning true stops traversal early.
+      const scanTable = async (rootPgno, onRow, { maxCol = Infinity, minRowid = null, reverse = false } = {}) => {
         const visited = new Set()
         let pagesRead = 0
         let stop = false
@@ -427,23 +602,46 @@ export async function withSqliteBtreeReader(file, fn) {
               failed = true
               return
             }
-            for (let i = 0; i < cellCount && !stop && !failed; i++) {
-              const coff = buf.readUInt16BE(ptrStart + i * 2)
-              if (coff + 4 > usableSize) {
-                failed = true
-                return
+            if (reverse) {
+              if (!stop && !failed && rightChild > 0) await visit(rightChild)
+              for (let i = cellCount - 1; i >= 0 && !stop && !failed; i--) {
+                const coff = buf.readUInt16BE(ptrStart + i * 2)
+                if (coff + 4 > usableSize) {
+                  failed = true
+                  return
+                }
+                const leftChild = buf.readUInt32BE(coff)
+                if (minRowid != null) {
+                  const [key] = readVarint(buf, coff + 4)
+                  if (key < minRowid) break
+                }
+                await visit(leftChild)
               }
-              const leftChild = buf.readUInt32BE(coff)
-              await visit(leftChild)
+            } else {
+              for (let i = 0; i < cellCount && !stop && !failed; i++) {
+                const coff = buf.readUInt16BE(ptrStart + i * 2)
+                if (coff + 4 > usableSize) {
+                  failed = true
+                  return
+                }
+                const leftChild = buf.readUInt32BE(coff)
+                if (minRowid != null) {
+                  const [key] = readVarint(buf, coff + 4)
+                  if (key < minRowid) continue
+                }
+                await visit(leftChild)
+              }
+              if (!stop && !failed && rightChild > 0) await visit(rightChild)
             }
-            if (!stop && !failed && rightChild > 0) await visit(rightChild)
           } else if (pageType === 0x0d) {
             const ptrStart = base + 8
             if (ptrStart + cellCount * 2 > usableSize) {
               failed = true
               return
             }
-            for (let i = 0; i < cellCount && !stop && !failed; i++) {
+            const step = reverse ? -1 : 1
+            const startIdx = reverse ? cellCount - 1 : 0
+            for (let i = startIdx; i >= 0 && i < cellCount && !stop && !failed; i += step) {
               const coff = buf.readUInt16BE(ptrStart + i * 2)
               if (coff >= usableSize) {
                 failed = true
@@ -451,6 +649,10 @@ export async function withSqliteBtreeReader(file, fn) {
               }
               const [payloadLen, a] = readVarint(buf, coff)
               const [rowid, payloadStart] = readVarint(buf, a)
+              if (minRowid != null && rowid < minRowid) {
+                if (reverse) break
+                continue
+              }
               const payload = await readTableCellPayload(buf, payloadStart, payloadLen, maxCol)
               if (!payload) {
                 failed = true
@@ -490,11 +692,13 @@ export async function withSqliteBtreeReader(file, fn) {
         if (result === null) fallback = true
       }
     } finally {
+      await walHandle?.close().catch(() => {})
       await handle.close()
     }
 
     const after = await Promise.all(paths.map(stamp))
     if (before.every((s, i) => s === after[i])) {
+      if (walNextCacheEntry !== undefined) setCachedWalIndex(file + '-wal', walNextCacheEntry)
       if (fallback) return { ok: false, reason: 'btree-fallback' }
       return { ok: true, value: result }
     }

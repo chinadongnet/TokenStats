@@ -46,7 +46,41 @@ try {
   db2.db.run('DROP TABLE cloud_sync')
   const recovered = db2.getCloudSync()
   assert.ok(recovered && typeof recovered === 'object', 'rows() must recover core tables from disk')
+
+  // 3b. usage_root_hourly parts_json gzip compression & cliHistory decode round-trip
+  const bigPartsRecs = Array.from({ length: 20 }, (_, i) => ({
+    cli: 'agy',
+    ts: Date.parse('2026-12-01T10:00:00Z') + i * 1000,
+    model: 'Gemini 4 Neon (XHigh)',
+    root: 'c:/test/agy',
+    sessionId: 's1',
+    project: 'p1',
+    input: 100 + i,
+    output: 20,
+    cacheRead: 50,
+    cacheCreate: 0,
+    reasoning: 5,
+    total: 170 + i,
+    dedupKey: `agy-response:resp-${i}-padding-for-compression`,
+  }))
+  db2.ingest(bigPartsRecs, { persist: true })
+  const rawParts = db2.rows("SELECT parts_json FROM usage_root_hourly WHERE cli = 'agy' LIMIT 1")[0]?.parts_json
+  assert.ok(isCompressedArchive(rawParts), 'large usage_root_hourly parts_json must be gzip-compressed')
+  const decodedHist = db2.cliHistory('agy')
+  assert.equal(decodedHist.length, 1)
+  assert.equal(decodedHist[0].parts.length, 20)
   db2.close()
+
+  // 3c. Corrupt (zero-filled) database quarantine and automatic recovery
+  fs.writeFileSync(dbPath, Buffer.alloc(65536, 0))
+  const db3 = await new UsageDb({ dbPath }).open()
+  assert.equal(db3.recoveredFromCorrupt, true, 'zero-filled sqlite must trigger quarantine recovery')
+  assert.ok(
+    fs.readdirSync(tmpDir).some((f) => f.startsWith('usage.sqlite.corrupt-')),
+    'corrupt sqlite file must be preserved under a .corrupt- backup name'
+  )
+  assert.deepEqual(db3.listSubscriptions(), [])
+  db3.close()
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })
 }

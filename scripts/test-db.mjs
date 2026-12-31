@@ -267,8 +267,29 @@ if (postSyncAcc.totals.all.total !== 200) {
   throw new Error(`Expected mid-flight local ingest (200) to be preserved over stale sync response (100), got ${postSyncAcc.totals.all.total}`)
 }
 
-// Verify authoritative local reduction (e.g. rewritten/shrunk bucket from 200 to 100) replaces higher stale sync response
-db.ingest([
+// Verify server's higher token total wins over smaller local buckets AND
+// cloud-only historical rows (including mid-range pruned local CLIs and
+// historical LiteLLM buckets) survive saveCloudAccountSync + local ingest
+// and appear in recordsForDevice().
+const olderHour = nowHour - 48 * 3600000
+const prunedMidHour = nowHour - 24 * 3600000
+const olderLiteDay = nowHour - 60 * 86400000
+const partialLocalRecs = [
+  {
+    ts: olderHour,
+    cli: 'claude',
+    model: 'claude-sonnet-4-5',
+    project: 'local-proj',
+    sessionId: 's0',
+    input: 30,
+    output: 20,
+    cacheRead: 0,
+    cacheCreate: 0,
+    reasoning: 0,
+    total: 50,
+    cost: 0.5,
+    turns: 1,
+  },
   {
     ts: nowHour,
     cli: 'claude',
@@ -284,24 +305,71 @@ db.ingest([
     cost: 1.0,
     turns: 1,
   },
-])
+  {
+    ts: nowHour,
+    cli: 'litellm:p-hist',
+    model: 'mimo-v2.5',
+    project: 'team-key',
+    sessionId: 'l-now',
+    input: 50,
+    output: 50,
+    cacheRead: 0,
+    cacheCreate: 0,
+    reasoning: 0,
+    total: 100,
+    cost: 1.0,
+    turns: 1,
+  },
+]
+db.ingest(partialLocalRecs)
 db.saveCloudAccountSync(
   {
     currentKeyId: 'dev-1',
     devices: [{ id: 'dev-1', name: 'PC-1', lastSyncAt: 2000, revoked: false, isCurrent: true }],
     snapshots: [],
     hours: [
+      { keyId: 'dev-1', hour: olderHour, cli: 'claude', model: 'claude-sonnet-4-5', input: 30, output: 20, total: 50, cost: 0.5, turns: 1 },
+      // Mid-range hour pruned off local disk (between olderHour and nowHour)
+      { keyId: 'dev-1', hour: prunedMidHour, cli: 'claude', model: 'claude-sonnet-4-5', input: 150, output: 150, total: 300, cost: 3.0, turns: 3 },
+      // Overlapping hour where server has higher total (200) than local (100)
       { keyId: 'dev-1', hour: nowHour, cli: 'claude', model: 'claude-sonnet-4-5', input: 120, output: 80, total: 200, cost: 2.0, turns: 2 },
+      // Historical LiteLLM bucket beyond local 35-day archive + higher server current day (250 > local 100)
+      { keyId: 'dev-1', hour: olderLiteDay, cli: 'litellm:p-hist', model: 'mimo-v2.5', input: 200, output: 200, total: 400, cost: 4.0, turns: 4 },
+      { keyId: 'dev-1', hour: nowHour, cli: 'litellm:p-hist', model: 'mimo-v2.5', input: 150, output: 100, total: 250, cost: 2.5, turns: 2 },
     ],
   },
   { authoritativeLocal: true }
 )
-const postShrinkAcc = db.cloudOverview('account')
-if (postShrinkAcc.totals.all.total !== 100) {
-  throw new Error(`Expected authoritative local reduction (100) to replace stale sync response (200), got ${postShrinkAcc.totals.all.total}`)
+// Expected: 50 (older) + 300 (prunedMid) + 200 (server > local 100) + 400 (hist lite) + 250 (server lite > local 100) = 1200
+const postHighWaterAcc = db.cloudOverview('account')
+if (postHighWaterAcc.totals.all.total !== 1200) {
+  throw new Error(`Expected server highest totals to be preserved (1200), got ${postHighWaterAcc.totals.all.total}`)
+}
+// Subsequent local ingest with the smaller/partial local records must NEVER shrink cloud totals
+db.ingest(partialLocalRecs)
+const afterReingestAcc = db.cloudOverview('account')
+if (afterReingestAcc.totals.all.total !== 1200) {
+  throw new Error(`Expected local ingest not to shrink server totals (1200), got ${afterReingestAcc.totals.all.total}`)
+}
+const accRecsTotal = db.recordsForDevice('account', partialLocalRecs).reduce((n, r) => n + r.total, 0)
+if (accRecsTotal !== 1200) {
+  throw new Error(`Expected recordsForDevice('account') to match server highest totals (1200), got ${accRecsTotal}`)
+}
+const curDevRecsTotal = db.recordsForDevice('dev-1', partialLocalRecs).reduce((n, r) => n + r.total, 0)
+if (curDevRecsTotal !== 1200) {
+  throw new Error(`Expected recordsForDevice('dev-1') to match server highest totals (1200), got ${curDevRecsTotal}`)
+}
+const aliasedLiteTotal = db
+  .recordsForDevice('account', partialLocalRecs)
+  .filter((r) => r.cli === 'litellm:p-hist' && r.project === 'team-key')
+  .reduce((n, r) => n + r.total, 0)
+if (aliasedLiteTotal !== 100) {
+  throw new Error(`Expected local LiteLLM keyAlias attribution (100) to stay intact alongside server deficit, got ${aliasedLiteTotal}`)
 }
 
-// Verify mid-flight model rename and source removal remove obsolete current-device rows from sync response
+// Verify explicit LiteLLM model rename, hide, and provider delete remove obsolete
+// current-device rows from sync response while preserving unrelated history
+db.saveModelSetting({ providerId: 'p1', model: 'gpt-4o', visible: true, displayName: 'Friendly GPT-4o' })
 db.ingest([
   {
     ts: nowHour,
@@ -332,20 +400,46 @@ const postRenameAcc = db.cloudOverview('account')
 if (postRenameAcc.totals.all.total !== 100) {
   throw new Error(`Expected mid-flight renamed model not to duplicate old server row (100), got ${postRenameAcc.totals.all.total}`)
 }
+// When raw model 'openai/mimo' is renamed to display name 'mimo' (visible=1)
+// AND raw model 'mimo' is hidden (visible=0), the active display name 'mimo'
+// must NOT be treated as hidden and dropped from cloud_usage_hourly.
+db.saveModelSetting({ providerId: 'p-alias', model: 'openai/mimo', visible: true, displayName: 'mimo' })
+db.saveModelSetting({ providerId: 'p-alias', model: 'mimo', visible: false, displayName: null })
+db.updateCloudSyncState({ pendingPruneClis: [] })
 db.ingest([])
 db.saveCloudAccountSync({
   currentKeyId: 'dev-1',
   devices: [{ id: 'dev-1', name: 'PC-1', lastSyncAt: 2000, revoked: false, isCurrent: true }],
   snapshots: [],
   hours: [
-    // Stale server row for a model/source that was just hidden or deleted locally
+    { keyId: 'dev-1', hour: nowHour, cli: 'litellm:p-alias', model: 'mimo', input: 300, output: 200, total: 500, cost: 5.0, turns: 2 },
+    { keyId: 'dev-1', hour: nowHour, cli: 'litellm:p-alias', model: 'openai/mimo', input: 300, output: 200, total: 500, cost: 5.0, turns: 2 },
+  ],
+})
+const aliasClashOv = db.cloudOverview('account')
+if (aliasClashOv.totals.all.total !== 500) {
+  throw new Error(`Expected visible renamed LiteLLM display name 'mimo' (500) to survive hidden raw 'mimo' collision, got ${aliasClashOv.totals.all.total}`)
+}
+db.deleteLitellmProvider('p-alias')
+db.deleteLitellmProvider('p1')
+db.ingest([])
+db.saveCloudAccountSync({
+  currentKeyId: 'dev-1',
+  devices: [{ id: 'dev-1', name: 'PC-1', lastSyncAt: 2000, revoked: false, isCurrent: true }],
+  snapshots: [],
+  hours: [
+    // Stale server row for a provider that was explicitly deleted locally
     { keyId: 'dev-1', hour: nowHour, cli: 'litellm:p1', model: 'Friendly GPT-4o', input: 50, output: 50, total: 100, cost: 1.0, turns: 1 },
   ],
 })
 const postHideAcc = db.cloudOverview('account')
 if (postHideAcc.totals.all.total !== 0) {
-  throw new Error(`Expected hidden/deleted local source not to be restored by stale sync response (0), got ${postHideAcc.totals.all.total}`)
+  throw new Error(`Expected explicitly deleted LiteLLM source not to be restored by stale sync response (0), got ${postHideAcc.totals.all.total}`)
 }
+// Clear pendingPruneClis and deleted set from the synthetic p1/p-alias tests above
+db.updateCloudSyncState({ pendingPruneClis: [] })
+db._deletedLitellmClis?.delete('litellm:p1')
+db._deletedLitellmClis?.delete('litellm:p-alias')
 
 // Verify local ingest does not advance last_sync_at or steal server-source ownership from a fresher remote device
 db.saveCloudAccountSync({

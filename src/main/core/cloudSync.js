@@ -357,7 +357,7 @@ export async function performSync({
     }
 
     if (accountSync) {
-      db.saveCloudAccountSync(accountSync, { authoritativeLocal: true })
+      db.saveCloudAccountSync(accountSync)
     }
 
     let pulledSubscriptions = false

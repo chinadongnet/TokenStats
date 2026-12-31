@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import readline from 'node:readline'
 import zlib from 'node:zlib'
-import { promisify } from 'node:util'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { claude } from './parsers/claude.js'
 import { codex, exportCodexLimitsState, importCodexLimitsState } from './parsers/codex.js'
 import { zstdToString } from './zstdText.js'
@@ -12,34 +12,110 @@ import { antigravity } from './parsers/antigravity.js'
 import { cursor } from './parsers/cursor.js'
 import { costFor, pricingInfoFor } from './pricing.js'
 import { CLIS } from './paths.js'
-import { writeFileAtomic, writeFileAtomicSync } from './atomicWrite.js'
+import { renameAtomic, writeFileAtomicSync } from './atomicWrite.js'
 
-const gzipAsync = promisify(zlib.gzip)
-const gunzipAsync = promisify(zlib.gunzip)
+const JSONL_CHUNK_BYTES = 1024 * 1024
+const CACHE_BATCH_FILES = 250
 
 const PARSERS = [claude, codex, geminiJsonl, geminiJson, antigravity, cursor]
 
-// How often the local sweep re-checks known files (see start()). Native
-// recursive fs.watch already handles normal writes within ~400ms; this sweep is
-// the fallback for Windows writers that append without advancing mtime (Codex
-// rollouts, open SQLite WAL files). Routine 8s sweeps only stat new, live-WAL,
-// Codex, or recently-active (2h) files; every ~64s stats all files; every ~10m
-// also checks headers of 24h-warm DBs.
+// How often the local sweep re-checks hot open files (see start()). Native
+// recursive fs.watch handles creates/deletes/normal writes within ~400ms; this
+// sweep is the fallback for Windows writers that append without advancing mtime
+// (Codex rollouts, open SQLite WAL files). Routine 8s sweeps check ONLY hot
+// files already in `this.files` (zero `readdir` when watchers are active); full
+// directory walk + stat runs every ~5m; 24h-warm DB header sweep every ~15m.
 export const SWEEP_MS = 8 * 1000
-const FULL_STAT_EVERY_SWEEPS = 8 // ~64s full stat across all files
-const FULL_SIG_EVERY_SWEEPS = 75 // ~10 min header sweep for 24h-warm DBs
+const FULL_STAT_EVERY_SWEEPS = 38 // ~5 min full walk + stat across all roots
+const FULL_SIG_EVERY_SWEEPS = 112 // ~15 min header sweep for 24h-warm DBs
 const HOT_STAT_WINDOW_MS = 2 * 3600 * 1000
+const CODEX_HOT_WINDOW_MS = 24 * 3600 * 1000
+const CODEX_HOT_NEWEST_KEEP = 8
 const RECENT_SIG_WINDOW_MS = 15 * 60 * 1000
 const COLD_FULL_SIG_WINDOW_MS = 24 * 3600 * 1000
+const PATH_WATCH_MIN_COOLDOWN_MS = 2000
 const LARGE_WATCH_BYTES = 4 * 1024 * 1024
-const LARGE_WATCH_COOLDOWN_MS = 5000
+const LARGE_WATCH_COOLDOWN_MS = 10000
+const CACHE_SAVE_DELAY_MS = 5 * 60 * 1000
+const JSONL_NOOP_DIRTY_BYTES = 64 * 1024
 const SCAN_CONCURRENCY = 8
-// Bump when a parser starts ignoring records that older caches still hold
-// (Codex ambient suggestion lines, including ignored turn keys in file state).
-const PARSE_CACHE_VERSION = 3
+// v4: string-pooled compact tuple cache (~6x smaller raw JSON & peak RSS vs v3).
+// loadCache() still reads v3 caches seamlessly so upgrades avoid a cold rescan.
+const PARSE_CACHE_VERSION = 4
+
+// Intern repeated low-cardinality strings (cli, model, project, root) so V8
+// shares string storage across 150k+ records instead of duplicating them.
+const _internMap = new Map()
+function internStr(s) {
+  if (typeof s !== 'string' || s.length === 0) return s
+  const hit = _internMap.get(s)
+  if (hit !== undefined) return hit
+  if (_internMap.size > 20000) _internMap.clear()
+  _internMap.set(s, s)
+  return s
+}
+
+function internRecord(r, normRoot) {
+  if (!r || typeof r !== 'object') return r
+  if (r.cli) r.cli = internStr(r.cli)
+  if (r.model) r.model = internStr(r.model)
+  if (r.project) r.project = internStr(r.project)
+  if (normRoot && !r.root) r.root = normRoot
+  else if (r.root) r.root = internStr(r.root)
+  return r
+}
+
+// Only Claude (repeated content-block lines) and Gemini (re-appended message
+// arrays) emit true intra-file duplicates. Codex turn keys are for cross-file
+// (.jsonl vs .jsonl.zst / desktop log) dedup and must stay intact per file.
+const INTRA_FILE_DEDUP_CLIS = new Set(['claude', 'gemini'])
+
+function dedupeWithinFile(records, cli) {
+  if (!INTRA_FILE_DEDUP_CLIS.has(cli)) return records || []
+  if (!Array.isArray(records) || records.length <= 1) return records || []
+  let seen = null
+  let out = null
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i]
+    const dk = r?.dedupKey
+    if (dk) {
+      if (!seen) seen = new Set()
+      if (seen.has(dk)) {
+        if (!out) out = records.slice(0, i)
+        continue
+      }
+      seen.add(dk)
+    }
+    if (out) out.push(r)
+  }
+  return out || records
+}
+
+function parseSidecarBytes(sidecarsSig) {
+  if (typeof sidecarsSig !== 'string' || !sidecarsSig) return 0
+  let sum = 0
+  for (const part of sidecarsSig.split('|')) {
+    if (!part || part.endsWith(':missing')) continue
+    const firstColon = part.indexOf(':')
+    if (firstColon < 0) continue
+    const secondColon = part.indexOf(':', firstColon + 1)
+    const sz = Number(secondColon > firstColon ? part.slice(firstColon + 1, secondColon) : part.slice(firstColon + 1))
+    if (Number.isFinite(sz) && sz > 0) sum += sz
+  }
+  return sum
+}
+
+function defaultSessionIdForFile(file, baseName) {
+  const b = baseName || path.basename(file)
+  if (b.endsWith('.db')) return b.slice(0, -3)
+  if (b.endsWith('.jsonl.zst')) return b.slice(0, -10)
+  if (b.endsWith('.jsonl')) return b.slice(0, -6)
+  if (b.endsWith('.json')) return b.slice(0, -5)
+  return b
+}
 
 // In-memory index of every parsed file:
-//   path -> { parser, size, mtimeMs, state, records[] }
+//   path -> { parser, normRoot, size, mtimeMs, sidecarBytes, sidecarsSig, signature, state, records[] }
 // JSONL files are tailed incrementally from the last byte offset; JSON files
 // (Gemini) are re-parsed whole. Aggregation is computed on demand from records.
 export class Store extends EventEmitter {
@@ -48,6 +124,7 @@ export class Store extends EventEmitter {
     this.files = new Map()
     this.history = new Map()
     this.watchers = []
+    this._watchedRoots = new Set()
     this._scanTimer = null
     this._pollTimers = []
     this._ingesting = new Map()
@@ -68,70 +145,263 @@ export class Store extends EventEmitter {
 
   // ---- persistent per-file parse cache ------------------------------------
 
+  _restoreV4Row(row, strs, savedAt) {
+    if (!Array.isArray(row) || row.length < 8) return false
+    const [dirIdx, baseName, size, mtimeMs, sidecarsSigIdx, signature, state, compactRecs] = row
+    if (typeof baseName !== 'string' || !Array.isArray(compactRecs)) return false
+    const sAt = (idx) => (idx >= 0 && idx < strs.length ? strs[idx] : '')
+    const dir = sAt(dirIdx)
+    const file = dir ? path.join(dir, baseName) : baseName
+    const parser = this.parserFor(file)
+    if (!parser || parser.network) return false
+    if (this.files.has(file)) return false
+    const normRoot = findNormRoot(file, parser)
+    const defSid = defaultSessionIdForFile(file, baseName)
+    const records = new Array(compactRecs.length)
+    let outIdx = 0
+    for (let i = 0; i < compactRecs.length; i++) {
+      const c = compactRecs[i]
+      if (!Array.isArray(c) || c.length < 12) continue
+      const flags = c[11] || 0
+      let dk = null
+      if (flags & 8) {
+        const rawDk = c[12]
+        if (typeof rawDk === 'string') {
+          if (flags & 16) dk = 'agy-response:' + rawDk
+          else if (flags & 32) dk = 'codex|turn|' + rawDk
+          else dk = rawDk
+        }
+      }
+      const rec = {
+        cli: internStr(sAt(c[0])),
+        ts: c[1],
+        model: internStr(sAt(c[2])),
+        sessionId: c[3] === -1 ? defSid : sAt(c[3]),
+        project: internStr(sAt(c[4])),
+        input: c[5],
+        output: c[6],
+        cacheRead: c[7],
+        cacheCreate: c[8],
+        reasoning: c[9],
+        total: c[10],
+      }
+      if (flags & 1) rec.reasoningIncludedInOutput = true
+      if (dk) rec.dedupKey = dk
+      if (flags & 2) rec.cost = c[13]
+      if (flags & 4) rec.turns = c[14]
+      if (normRoot) rec.root = normRoot
+      records[outIdx++] = rec
+    }
+    if (outIdx < records.length) records.length = outIdx
+    const sidecarsSig = sAt(sidecarsSigIdx)
+    this.files.set(file, {
+      parser,
+      normRoot,
+      size: Number(size) || 0,
+      mtimeMs: Number(mtimeMs) || 0,
+      sidecarBytes: parseSidecarBytes(sidecarsSig),
+      sidecarsSig: typeof sidecarsSig === 'string' ? sidecarsSig : '',
+      signature: typeof signature === 'string' ? signature : undefined,
+      state: state && typeof state === 'object' ? state : {},
+      records: dedupeWithinFile(records, parser.cli),
+      lastParsedAt: savedAt,
+      fromCache: true,
+    })
+    return true
+  }
+
+  _restoreV3Row(row, savedAt) {
+    if (!Array.isArray(row) || row.length < 7) return false
+    const [file, size, mtimeMs, sidecarsSig, signature, state, rawRecs] = row
+    if (typeof file !== 'string' || !Array.isArray(rawRecs)) return false
+    const parser = this.parserFor(file)
+    if (!parser || parser.network) return false
+    if (this.files.has(file)) return false
+    const normRoot = findNormRoot(file, parser)
+    const records = dedupeWithinFile(rawRecs, parser.cli)
+    for (let i = 0; i < records.length; i++) internRecord(records[i], normRoot)
+    const sigStr = typeof sidecarsSig === 'string' ? sidecarsSig : ''
+    this.files.set(file, {
+      parser,
+      normRoot,
+      size: Number(size) || 0,
+      mtimeMs: Number(mtimeMs) || 0,
+      sidecarBytes: parseSidecarBytes(sigStr),
+      sidecarsSig: sigStr,
+      signature: typeof signature === 'string' ? signature : undefined,
+      state: state && typeof state === 'object' ? state : {},
+      records,
+      lastParsedAt: savedAt,
+      fromCache: true,
+    })
+    return true
+  }
+
   async loadCache() {
     if (!this._cachePath) return false
+    let rs = null
+    let gunzip = null
+    let rl = null
     try {
-      const gz = await fsp.readFile(this._cachePath)
-      const raw = await gunzipAsync(gz)
-      const doc = JSON.parse(raw.toString('utf8'))
-      if (!doc || doc.version !== PARSE_CACHE_VERSION || !Array.isArray(doc.files)) return false
-      if (doc.codexLimits) importCodexLimitsState(doc.codexLimits)
-      const savedAt = Number(doc.savedAt) || 0
+      await fsp.access(this._cachePath)
+      rs = fs.createReadStream(this._cachePath, { highWaterMark: 64 * 1024 })
+      gunzip = zlib.createGunzip({ chunkSize: 64 * 1024 })
+      // Forward stream errors into gunzip so the readline async iterator rejects cleanly.
+      rs.on('error', (err) => gunzip.destroy(err))
+      rs.pipe(gunzip)
+      rl = readline.createInterface({ input: gunzip, crlfDelay: Infinity })
+
+      let header = null
+      let strs = null
+      let savedAt = 0
       let restored = 0
-      for (const row of doc.files) {
-        if (!Array.isArray(row) || row.length < 7) continue
-        const [file, size, mtimeMs, sidecarsSig, signature, state, records] = row
-        if (typeof file !== 'string' || !Array.isArray(records)) continue
-        const parser = this.parserFor(file)
-        if (!parser || parser.network) continue
-        if (this.files.has(file)) continue
-        this.files.set(file, {
-          parser,
-          size: Number(size) || 0,
-          mtimeMs: Number(mtimeMs) || 0,
-          sidecarsSig: typeof sidecarsSig === 'string' ? sidecarsSig : '',
-          signature: typeof signature === 'string' ? signature : undefined,
-          state: state && typeof state === 'object' ? state : {},
-          records,
-          lastParsedAt: savedAt,
-          fromCache: true,
-        })
-        restored++
+      let isNdjsonV4 = false
+
+      for await (const line of rl) {
+        if (!line) continue
+        if (!header) {
+          header = JSON.parse(line)
+          if (!header || typeof header !== 'object') return false
+          if (header.version !== PARSE_CACHE_VERSION && header.version !== 3) return false
+          if (header.codexLimits) importCodexLimitsState(header.codexLimits)
+          savedAt = Number(header.savedAt) || 0
+          if (header.version === PARSE_CACHE_VERSION && header.format === 'ndjson' && Array.isArray(header.strings)) {
+            isNdjsonV4 = true
+            strs = header.strings
+          } else if (header.version === PARSE_CACHE_VERSION && Array.isArray(header.strings) && Array.isArray(header.files)) {
+            for (const row of header.files) {
+              if (this._restoreV4Row(row, header.strings, savedAt)) restored++
+            }
+            if (restored > 0) this._cacheDirty = true
+            break
+          } else if (header.version === 3 && Array.isArray(header.files)) {
+            for (const row of header.files) {
+              if (this._restoreV3Row(row, savedAt)) restored++
+            }
+            if (restored > 0) this._cacheDirty = true
+            break
+          } else {
+            return false
+          }
+          continue
+        }
+        if (isNdjsonV4) {
+          const batch = JSON.parse(line)
+          if (!Array.isArray(batch)) continue
+          for (let i = 0; i < batch.length; i++) {
+            if (this._restoreV4Row(batch[i], strs, savedAt)) restored++
+          }
+        }
       }
       this._cacheLoaded = restored > 0
       return this._cacheLoaded
     } catch {
       return false
+    } finally {
+      rl?.close()
+      rs?.destroy()
+      gunzip?.destroy()
     }
   }
 
-  _serializeCachePayload() {
-    const files = []
+  _collectCacheEncodingContext() {
+    const strings = []
+    const strIdx = new Map()
+    const putStr = (s) => {
+      const val = typeof s === 'string' ? s : ''
+      let idx = strIdx.get(val)
+      if (idx === undefined) {
+        idx = strings.length
+        strings.push(val)
+        strIdx.set(val, idx)
+      }
+      return idx
+    }
+    const entries = []
     for (const [file, entry] of this.files.entries()) {
       if (!entry?.parser || entry.parser.network) continue
       if (file.startsWith('poller:') || file.startsWith('bootstrap:') || file.startsWith('virtual:')) continue
       if (entry.tail && entry.tail.length > 0) continue
       if (entry.signature === undefined) continue
       if (!Array.isArray(entry.records)) continue
-      files.push([
-        file,
-        entry.size || 0,
-        entry.mtimeMs || 0,
-        entry.sidecarsSig || '',
-        entry.signature ?? '',
-        entry.state && Object.keys(entry.state).length ? entry.state : null,
-        entry.records,
-      ])
+      const dir = path.dirname(file)
+      const baseName = path.basename(file)
+      const defSid = defaultSessionIdForFile(file, baseName)
+      putStr(dir)
+      putStr(entry.sidecarsSig || '')
+      for (let i = 0; i < entry.records.length; i++) {
+        const r = entry.records[i]
+        putStr(r.cli)
+        putStr(r.model)
+        if (r.sessionId !== defSid) putStr(r.sessionId)
+        putStr(r.project)
+      }
+      entries.push([file, dir, baseName, defSid, entry])
     }
-    return JSON.stringify({
-      version: PARSE_CACHE_VERSION,
-      savedAt: Date.now(),
-      codexLimits: exportCodexLimitsState(),
-      files,
-    })
+    return { strings, strIdx, entries }
   }
 
-  scheduleCacheSave(delayMs = 30000) {
+  _encodeCacheRow(dir, baseName, defSid, entry, strIdx) {
+    const getIdx = (s) => strIdx.get(typeof s === 'string' ? s : '') ?? 0
+    const compactRecs = new Array(entry.records.length)
+    for (let i = 0; i < entry.records.length; i++) {
+      const r = entry.records[i]
+      let flags = 0
+      if (r.reasoningIncludedInOutput) flags |= 1
+      const hasCost = typeof r.cost === 'number'
+      if (hasCost) flags |= 2
+      const hasTurns = typeof r.turns === 'number' && r.turns !== 1
+      if (hasTurns) flags |= 4
+      let dkOut = null
+      if (typeof r.dedupKey === 'string' && r.dedupKey.length > 0) {
+        flags |= 8
+        if (r.dedupKey.startsWith('agy-response:')) {
+          flags |= 16
+          dkOut = r.dedupKey.slice(13)
+        } else if (r.dedupKey.startsWith('codex|turn|')) {
+          flags |= 32
+          dkOut = r.dedupKey.slice(11)
+        } else {
+          dkOut = r.dedupKey
+        }
+      }
+      const sidIdx = r.sessionId === defSid ? -1 : getIdx(r.sessionId)
+      const tuple = [
+        getIdx(r.cli),
+        r.ts,
+        getIdx(r.model),
+        sidIdx,
+        getIdx(r.project),
+        r.input || 0,
+        r.output || 0,
+        r.cacheRead || 0,
+        r.cacheCreate || 0,
+        r.reasoning || 0,
+        r.total || 0,
+        flags,
+      ]
+      if (hasTurns) {
+        tuple.push(dkOut, hasCost ? r.cost : null, r.turns)
+      } else if (hasCost) {
+        tuple.push(dkOut, r.cost)
+      } else if (flags & 8) {
+        tuple.push(dkOut)
+      }
+      compactRecs[i] = tuple
+    }
+    return [
+      getIdx(dir),
+      baseName,
+      entry.size || 0,
+      entry.mtimeMs || 0,
+      getIdx(entry.sidecarsSig || ''),
+      entry.signature ?? '',
+      entry.state && Object.keys(entry.state).length ? entry.state : null,
+      compactRecs,
+    ]
+  }
+
+  scheduleCacheSave(delayMs = CACHE_SAVE_DELAY_MS) {
     if (!this._cachePath || !this._cacheDirty) return
     if (this._cacheSaveTimer) return
     this._cacheSaveTimer = setTimeout(() => {
@@ -145,17 +415,65 @@ export class Store extends EventEmitter {
     if (!this._cachePath || !this._cacheDirty) return false
     if (this._cacheSaving) return this._cacheSaving
     this._cacheDirty = false
-    const payload = this._serializeCachePayload()
+    const ctx = this._collectCacheEncodingContext()
+    const savedAt = Date.now()
+    const codexLimits = exportCodexLimitsState()
     this._cacheSaving = (async () => {
+      const tmpPath = `${this._cachePath}.${process.pid}.tmp`
+      let handle = null
       try {
-        const gz = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 1 })
-        const ok = await writeFileAtomic(this._cachePath, gz)
+        await fsp.mkdir(path.dirname(this._cachePath), { recursive: true })
+        handle = await fsp.open(tmpPath, 'w')
+        const gz = zlib.createGzip({ level: 1, chunkSize: 64 * 1024 })
+        let writeErr = null
+        const sinkDone = (async () => {
+          try {
+            for await (const chunk of gz) {
+              await handle.write(chunk)
+            }
+          } catch (err) {
+            writeErr = err
+            gz.destroy()
+          }
+        })()
+        const writeLine = async (str) => {
+          if (writeErr) throw writeErr
+          if (!gz.write(str)) await once(gz, 'drain')
+        }
+        await writeLine(
+          JSON.stringify({
+            version: PARSE_CACHE_VERSION,
+            format: 'ndjson',
+            savedAt,
+            codexLimits,
+            strings: ctx.strings,
+          }) + '\n'
+        )
+        const { entries, strIdx } = ctx
+        for (let i = 0; i < entries.length; i += CACHE_BATCH_FILES) {
+          const end = Math.min(entries.length, i + CACHE_BATCH_FILES)
+          const batch = new Array(end - i)
+          for (let j = i; j < end; j++) {
+            const [, dir, baseName, defSid, entry] = entries[j]
+            batch[j - i] = this._encodeCacheRow(dir, baseName, defSid, entry, strIdx)
+          }
+          await writeLine(JSON.stringify(batch) + '\n')
+        }
+        gz.end()
+        await sinkDone
+        if (writeErr) throw writeErr
+        await handle.sync()
+        await handle.close()
+        handle = null
+        const ok = await renameAtomic(tmpPath, this._cachePath)
         if (!ok) {
           this._cacheDirty = true
           return false
         }
         return true
       } catch {
+        if (handle) await handle.close().catch(() => {})
+        await fsp.unlink(tmpPath).catch(() => {})
         this._cacheDirty = true
         return false
       } finally {
@@ -173,8 +491,30 @@ export class Store extends EventEmitter {
     }
     if (!this._cachePath || !this._cacheDirty) return false
     try {
-      const payload = this._serializeCachePayload()
-      const gz = zlib.gzipSync(Buffer.from(payload, 'utf8'), { level: 1 })
+      const ctx = this._collectCacheEncodingContext()
+      const parts = [
+        Buffer.from(
+          JSON.stringify({
+            version: PARSE_CACHE_VERSION,
+            format: 'ndjson',
+            savedAt: Date.now(),
+            codexLimits: exportCodexLimitsState(),
+            strings: ctx.strings,
+          }) + '\n',
+          'utf8'
+        ),
+      ]
+      const { entries, strIdx } = ctx
+      for (let i = 0; i < entries.length; i += CACHE_BATCH_FILES) {
+        const end = Math.min(entries.length, i + CACHE_BATCH_FILES)
+        const batch = new Array(end - i)
+        for (let j = i; j < end; j++) {
+          const [, dir, baseName, defSid, entry] = entries[j]
+          batch[j - i] = this._encodeCacheRow(dir, baseName, defSid, entry, strIdx)
+        }
+        parts.push(Buffer.from(JSON.stringify(batch) + '\n', 'utf8'))
+      }
+      const gz = zlib.gzipSync(Buffer.concat(parts), { level: 1 })
       const ok = writeFileAtomicSync(this._cachePath, gz)
       if (!ok) {
         this._cacheDirty = true
@@ -641,20 +981,29 @@ export class Store extends EventEmitter {
 
     let entry = this.files.get(file)
     if (!entry) {
-      entry = { parser, size: 0, mtimeMs: 0, state: {}, records: [] }
+      entry = {
+        parser,
+        normRoot: findNormRoot(file, parser),
+        size: 0,
+        mtimeMs: 0,
+        sidecarBytes: 0,
+        state: {},
+        records: [],
+      }
       this.files.set(file, entry)
+    } else if (entry.normRoot === undefined) {
+      entry.normRoot = findNormRoot(file, parser)
     }
-    if (
-      honorCooldown &&
-      !force &&
-      parser.kind === 'path' &&
-      !parser.network &&
-      entry.size >= LARGE_WATCH_BYTES &&
-      entry.lastParsedAt &&
-      Date.now() - entry.lastParsedAt < LARGE_WATCH_COOLDOWN_MS
-    ) {
-      return false
+    if (honorCooldown && !force && parser.kind === 'path' && !parser.network && entry.lastParsedAt) {
+      const totalBytes = (entry.size || 0) + (entry.sidecarBytes || 0)
+      const cooldownMs = totalBytes >= LARGE_WATCH_BYTES ? LARGE_WATCH_COOLDOWN_MS : PATH_WATCH_MIN_COOLDOWN_MS
+      if (Date.now() - entry.lastParsedAt < cooldownMs) {
+        return false
+      }
     }
+    let sidecarBytes = 0
+    let walSize = 0
+    let hasNonEmptySidecar = false
     const sidecars = await Promise.all((parser.sidecars || []).map(async (suffix) => {
       const sidePath = file + suffix
       if (existingSidecars && !existingSidecars.has(sidePath)) {
@@ -662,19 +1011,23 @@ export class Store extends EventEmitter {
       }
       try {
         const s = await fsp.stat(sidePath)
-        return `${suffix}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`
+        const sz = s.size || 0
+        sidecarBytes += sz
+        if (sz > 0) hasNonEmptySidecar = true
+        if (suffix === '-wal') walSize = sz
+        return `${suffix}:${sz}:${s.mtimeMs}:${s.ctimeMs}`
       } catch (err) {
         if (err.code !== 'ENOENT') throw err
         return `${suffix}:missing`
       }
     }))
     const sidecarsSig = sidecars.join('|')
-    const hasLiveSidecar = sidecars.some((s) => !s.endsWith(':missing'))
-    const hasWal = !sidecars.some((s) => s === '-wal:missing')
+    const hasWal = walSize > 0
     // Skip opening thousands of old, untouched SQLite DBs on routine sweeps:
-    // files with a live WAL/journal or moved stat ALWAYS check; otherwise check
-    // headers within 15m on routine sweeps, within 24h on periodic full sweeps,
-    // and across all files only on explicit forceSignature (manual Refresh).
+    // files with a non-empty WAL/journal or moved stat ALWAYS check; a 0-byte
+    // idle -wal file that has not moved since the last sweep is treated as idle.
+    // Otherwise check headers within 15m on routine sweeps, within 24h on
+    // periodic full sweeps, and across all files only on explicit forceSignature.
     const ageMs = Date.now() - stat.mtimeMs
     const sigWindow = fullSignature ? COLD_FULL_SIG_WINDOW_MS : RECENT_SIG_WINDOW_MS
     if (
@@ -684,22 +1037,31 @@ export class Store extends EventEmitter {
       stat.mtimeMs === entry.mtimeMs &&
       stat.size === entry.size &&
       sidecarsSig === entry.sidecarsSig &&
-      !hasLiveSidecar &&
+      !hasNonEmptySidecar &&
       ageMs > sigWindow
     ) {
+      entry.sidecarBytes = sidecarBytes
       return false
     }
     const signature = sidecarsSig + (parser.signature ? await parser.signature(file, { hasWal }) : '')
-    if (!force && stat.mtimeMs === entry.mtimeMs && stat.size === entry.size && signature === entry.signature) return false
+    if (!force && stat.mtimeMs === entry.mtimeMs && stat.size === entry.size && signature === entry.signature) {
+      entry.sidecarBytes = sidecarBytes
+      return false
+    }
 
     const prevRecords = entry.records
+    const prevSignature = entry.signature
+    const prevSize = entry.size
+    const prevAgyLastIdx = entry.state?.agyLastIdx
     const beforeCodexLimits = parser === codex ? exportCodexLimitsState() : null
+    const normRoot = entry.normRoot
     let recordsChanged = true
     let nextSize = stat.size
     try {
       if (parser.kind === 'json') {
         const text = await fsp.readFile(file, 'utf8')
-        const nextRecords = parser.parseFile(text, file)
+        const nextRecords = dedupeWithinFile(parser.parseFile(text, file), parser.cli)
+        for (let i = 0; i < nextRecords.length; i++) internRecord(nextRecords[i], normRoot)
         if (recordsEqual(prevRecords, nextRecords)) {
           recordsChanged = false
         } else {
@@ -707,7 +1069,8 @@ export class Store extends EventEmitter {
         }
       } else if (parser.kind === 'binary') {
         const buf = await fsp.readFile(file)
-        const nextRecords = await parser.parseFile(buf, file)
+        const nextRecords = dedupeWithinFile(await parser.parseFile(buf, file), parser.cli)
+        for (let i = 0; i < nextRecords.length; i++) internRecord(nextRecords[i], normRoot)
         if (recordsEqual(prevRecords, nextRecords)) {
           recordsChanged = false
         } else {
@@ -716,12 +1079,22 @@ export class Store extends EventEmitter {
       } else if (parser.kind === 'path') {
         // File-backed parsers that need random/streamed access rather than a
         // whole-file Buffer. Cursor's state.vscdb can grow well past 2 GiB, and
-        // Antigravity DBs stream only needed B-tree pages.
-        const nextRecords = await parser.parseFile(file)
-        if (recordsEqual(prevRecords, nextRecords)) {
+        // Antigravity DBs stream only needed B-tree pages (tailing incrementally).
+        if (stat.size < entry.size && entry.state) {
+          delete entry.state.agyLastIdx
+          delete entry.state.agyUnresolved
+        }
+        const rawNext = await parser.parseFile(file, { prevRecords, state: entry.state, force })
+        if (rawNext === prevRecords) {
           recordsChanged = false
         } else {
-          entry.records = nextRecords
+          const nextRecords = dedupeWithinFile(rawNext, parser.cli)
+          for (let i = 0; i < nextRecords.length; i++) internRecord(nextRecords[i], normRoot)
+          if (recordsEqual(prevRecords, nextRecords)) {
+            recordsChanged = false
+          } else {
+            entry.records = nextRecords
+          }
         }
       } else if (file.endsWith('.jsonl.zst')) {
         // A zstd frame is not an append-only byte tail. Re-decode the whole
@@ -730,10 +1103,18 @@ export class Store extends EventEmitter {
         const text = zstdToString(await fsp.readFile(file))
         const state = {}
         const nextRecords = []
+        const dedupIntra = INTRA_FILE_DEDUP_CLIS.has(parser.cli)
+        const seenKeys = dedupIntra ? new Set() : null
         for (const line of text.split('\n')) {
           if (!line.trim()) continue
           const rec = parser.parseLine(line, state, file)
-          if (rec) nextRecords.push(rec)
+          if (!rec) continue
+          if (seenKeys && rec.dedupKey) {
+            if (seenKeys.has(rec.dedupKey)) continue
+            seenKeys.add(rec.dedupKey)
+          }
+          internRecord(rec, normRoot)
+          nextRecords.push(rec)
         }
         entry.state = state
         entry.tail = null
@@ -755,18 +1136,67 @@ export class Store extends EventEmitter {
           start = 0
         }
         if (stat.size > start) {
-          const chunk = await readRange(file, start, stat.size)
-          nextSize = start + chunk.length
-          const bytes = entry.tail?.length ? Buffer.concat([entry.tail, chunk]) : chunk
-          const end = bytes.lastIndexOf(10)
-          // Keep incomplete JSON AND split UTF-8 bytes until the writer appends
-          // the newline. Advancing the offset used to silently lose that turn.
-          entry.tail = end + 1 < bytes.length ? Buffer.from(bytes.subarray(end + 1)) : null
-          const lines = end < 0 ? [] : bytes.subarray(0, end).toString('utf8').split('\n')
-          for (const line of lines) {
-            if (!line.trim()) continue
-            const rec = parser.parseLine(line, entry.state, file)
-            if (rec) entry.records.push(rec)
+          // Stream large JSONL tails in bounded 1 MiB chunks so a 200-350 MB
+          // Claude/Codex transcript never spikes working set by 500+ MB.
+          const totalLen = stat.size - start
+          const dedupIntra = INTRA_FILE_DEDUP_CLIS.has(parser.cli)
+          let seenKeys = null
+          const processCompleteBytes = (buf, end) => {
+            if (end < 0) return
+            const lines = buf.subarray(0, end).toString('utf8').split('\n')
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i]
+              if (!line || !line.trim()) continue
+              const rec = parser.parseLine(line, entry.state, file)
+              if (!rec) continue
+              if (dedupIntra && rec.dedupKey) {
+                if (!seenKeys) {
+                  seenKeys = new Set()
+                  for (let k = 0; k < entry.records.length; k++) {
+                    const dk = entry.records[k]?.dedupKey
+                    if (dk) seenKeys.add(dk)
+                  }
+                }
+                if (seenKeys.has(rec.dedupKey)) continue
+                seenKeys.add(rec.dedupKey)
+              }
+              internRecord(rec, normRoot)
+              entry.records.push(rec)
+            }
+          }
+          if (totalLen <= JSONL_CHUNK_BYTES) {
+            const chunk = await readRange(file, start, stat.size)
+            nextSize = start + chunk.length
+            const bytes = entry.tail?.length ? Buffer.concat([entry.tail, chunk]) : chunk
+            const end = bytes.lastIndexOf(10)
+            entry.tail = end + 1 < bytes.length ? Buffer.from(bytes.subarray(end + 1)) : null
+            processCompleteBytes(bytes, end)
+          } else {
+            const handle = await fsp.open(file, 'r')
+            try {
+              const readBuf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES)
+              let pos = start
+              let tail = entry.tail?.length ? entry.tail : null
+              while (pos < stat.size) {
+                const want = Math.min(JSONL_CHUNK_BYTES, stat.size - pos)
+                const { bytesRead } = await handle.read(readBuf, 0, want, pos)
+                if (!bytesRead) break
+                pos += bytesRead
+                const view = readBuf.subarray(0, bytesRead)
+                const bytes = tail ? Buffer.concat([tail, view]) : view
+                const end = bytes.lastIndexOf(10)
+                if (end >= 0) {
+                  processCompleteBytes(bytes, end)
+                  tail = end + 1 < bytes.length ? Buffer.from(bytes.subarray(end + 1)) : null
+                } else {
+                  tail = tail ? bytes : Buffer.from(bytes)
+                }
+              }
+              nextSize = pos
+              entry.tail = tail
+            } finally {
+              await handle.close()
+            }
           }
         }
         const limitsChanged = parser === codex && exportCodexLimitsState() !== beforeCodexLimits
@@ -785,10 +1215,18 @@ export class Store extends EventEmitter {
     }
     entry.size = nextSize
     entry.mtimeMs = stat.mtimeMs
+    entry.sidecarBytes = sidecarBytes
     entry.sidecarsSig = sidecarsSig
     entry.signature = signature
     entry.lastParsedAt = Date.now()
-    if (!parser.network) this._cacheDirty = true
+    if (!parser.network) {
+      const stateMoved = entry.state?.agyLastIdx !== prevAgyLastIdx
+      const significantJsonlTail =
+        parser.kind === 'jsonl' && Math.abs(nextSize - prevSize) >= JSONL_NOOP_DIRTY_BYTES
+      if (recordsChanged || prevSignature === undefined || stateMoved || significantJsonlTail) {
+        this._cacheDirty = true
+      }
+    }
     return recordsChanged
   }
 
@@ -850,35 +1288,103 @@ export class Store extends EventEmitter {
   } = {}) {
     let changed = false
     const scannedParsers = new Set()
+    const walkedRootKeys = new Set()
     const seenFiles = new Set()
     const failedDirs = []
     const now = Date.now()
+    const canSkipWalk = hotOnly && !forceSignature && !fullSignature && this.watchers.length > 0
+
+    // Pre-collect hot targets from `this.files` in one fast in-memory pass so
+    // routine 8s sweeps skip walking 34k+ files across watched roots entirely.
+    let hotByParserRoot = null
+    if (canSkipWalk) {
+      hotByParserRoot = new Map()
+      const codexCandidates = []
+      const pushHot = (parser, normRoot, file) => {
+        const key = `${parser.cli}:${parser.kind}:${normRoot}`
+        let arr = hotByParserRoot.get(key)
+        if (!arr) {
+          arr = []
+          hotByParserRoot.set(key, arr)
+        }
+        arr.push(file)
+      }
+      for (const [file, entry] of this.files.entries()) {
+        if (!entry?.parser || entry.parser.network) continue
+        if (file.startsWith('poller:') || file.startsWith('bootstrap:') || file.startsWith('virtual:')) continue
+        const nr = entry.normRoot ?? findNormRoot(file, entry.parser)
+        if (!nr || !this._watchedRoots.has(nr)) continue
+        if (entry.parser === codex && !file.endsWith('.zst')) {
+          if (now - entry.mtimeMs <= CODEX_HOT_WINDOW_MS || entry.signature === undefined) {
+            pushHot(entry.parser, nr, file)
+          } else {
+            codexCandidates.push([entry.mtimeMs, nr, file])
+          }
+          continue
+        }
+        if (
+          entry.signature === undefined ||
+          (entry.sidecarBytes || 0) > 0 ||
+          now - entry.mtimeMs <= HOT_STAT_WINDOW_MS
+        ) {
+          pushHot(entry.parser, nr, file)
+        }
+      }
+      // Keep sweeping the newest few older Codex rollouts too in case a session
+      // stayed open across multiple days without advancing mtime.
+      if (codexCandidates.length) {
+        codexCandidates.sort((a, b) => b[0] - a[0])
+        for (let i = 0; i < Math.min(CODEX_HOT_NEWEST_KEEP, codexCandidates.length); i++) {
+          pushHot(codex, codexCandidates[i][1], codexCandidates[i][2])
+        }
+      }
+    }
+
+    // Cache directory walks within one scanAll() call so parsers sharing a root
+    // (geminiJsonl + geminiJson on ~/.gemini/tmp) only walk the tree once.
+    const rawWalkCache = new Map()
+    const walkRootRaw = async (root, sidecarSuffixes) => {
+      const nr = normRootCached(root)
+      const cacheKey = `${nr}|${sidecarSuffixes.join(',')}`
+      if (rawWalkCache.has(cacheKey)) return rawWalkCache.get(cacheKey)
+      const res = await walkAll(root, sidecarSuffixes)
+      rawWalkCache.set(cacheKey, res)
+      return res
+    }
+
     for (const parser of PARSERS) {
       if (localOnly && parser.network) continue
       scannedParsers.add(parser)
       const sidecarSuffixes = parser.sidecars || []
       for (const root of parser.roots) {
-        const { files, existingSidecars, failedDirs: walkFailed } = await walk(root, parser.match, sidecarSuffixes)
+        const nr = normRootCached(root)
+        if (canSkipWalk && !parser.network && this._watchedRoots.has(nr)) {
+          const targets = hotByParserRoot.get(`${parser.cli}:${parser.kind}:${nr}`)
+          if (!targets || !targets.length) continue
+          await mapWithConcurrency(targets, SCAN_CONCURRENCY, async (file) => {
+            if (await this.ingestFile(file, { fullSignature, forceSignature, existingSidecars: null, honorCooldown })) {
+              changed = true
+            }
+          })
+          continue
+        }
+        walkedRootKeys.add(`${parser.cli}:${parser.kind}:${nr}`)
+        const { allFiles, existingSidecars, failedDirs: walkFailed } = await walkRootRaw(root, sidecarSuffixes)
         if (walkFailed.length) failedDirs.push(...walkFailed)
+        const files = allFiles.filter((f) => parser.match(f))
         if (!files.length) continue
         for (const f of files) seenFiles.add(f)
-        // On routine 8s sweeps (`hotOnly`), avoid calling fsp.stat() on
-        // thousands of months-old untouched files: readdir already catches new
-        // files, deletions, and newly appeared WAL/journal sidecars, while
-        // fs.watch handles normal writes within ~400ms and a full stat sweep
-        // runs every ~64s. Always stat new files, live-sidecar files, Codex
-        // rollouts, and files modified within HOT_STAT_WINDOW_MS.
         const targets =
           hotOnly && !forceSignature && !fullSignature && !parser.network
             ? files.filter((file) => {
-                // Always stat active Codex .jsonl/.log files (open writers can
-                // append without moving mtime on Windows); compressed .zst
-                // archives follow the normal hot-window rule.
-                if (parser === codex && !file.endsWith('.zst')) return true
+                if (parser === codex && !file.endsWith('.zst')) {
+                  const entry = this.files.get(file)
+                  return !entry || entry.signature === undefined || now - entry.mtimeMs <= CODEX_HOT_WINDOW_MS
+                }
                 const entry = this.files.get(file)
                 if (!entry || entry.signature === undefined) return true
                 if (sidecarSuffixes.some((s) => existingSidecars?.has(file + s))) return true
-                if (entry.sidecarsSig && entry.sidecarsSig.split('|').some((s) => !s.endsWith(':missing'))) return true
+                if ((entry.sidecarBytes || 0) > 0) return true
                 return now - entry.mtimeMs <= HOT_STAT_WINDOW_MS
               })
             : files
@@ -893,26 +1399,30 @@ export class Store extends EventEmitter {
         })
       }
     }
-    // Prune deleted or stale cached files belonging to parsers we just walked.
-    // Never prune entries under directories whose readdir failed (e.g. transient
-    // EACCES on an extra root), and confirm missing status via stat before deleting.
-    for (const [key, entry] of [...this.files.entries()]) {
-      if (key.startsWith('poller:') || key.startsWith('bootstrap:') || key.startsWith('virtual:')) continue
-      if (!entry?.parser || !scannedParsers.has(entry.parser)) continue
-      if (seenFiles.has(key)) continue
-      const nk = norm(key)
-      if (failedDirs.some((d) => inRoot(nk, d))) continue
-      let missing = false
-      try {
-        await fsp.stat(key)
-      } catch (err) {
-        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') missing = true
-      }
-      if (missing) {
-        this._archiveDeletedEntry(key, entry)
-        this.files.delete(key)
-        if (!entry.parser.network) this._cacheDirty = true
-        if (entry.records?.length) changed = true
+    // Prune deleted or stale cached files belonging to parsers/roots we walked.
+    // Never prune entries under roots we intentionally skipped in hotOnly mode
+    // or directories whose readdir failed (e.g. transient EACCES on extra root).
+    if (walkedRootKeys.size > 0) {
+      for (const [key, entry] of [...this.files.entries()]) {
+        if (key.startsWith('poller:') || key.startsWith('bootstrap:') || key.startsWith('virtual:')) continue
+        if (!entry?.parser || !scannedParsers.has(entry.parser)) continue
+        const entryRoot = entry.normRoot ?? findNormRoot(key, entry.parser)
+        if (!entryRoot || !walkedRootKeys.has(`${entry.parser.cli}:${entry.parser.kind}:${entryRoot}`)) continue
+        if (seenFiles.has(key)) continue
+        const nk = norm(key)
+        if (failedDirs.some((d) => inRoot(nk, d))) continue
+        let missing = false
+        try {
+          await fsp.stat(key)
+        } catch (err) {
+          if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') missing = true
+        }
+        if (missing) {
+          this._archiveDeletedEntry(key, entry)
+          this.files.delete(key)
+          if (!entry.parser.network) this._cacheDirty = true
+          if (entry.records?.length) changed = true
+        }
       }
     }
     if (this._cacheDirty) this.scheduleCacheSave()
@@ -966,33 +1476,108 @@ export class Store extends EventEmitter {
   // on-disk duplicates (Claude content-block lines, Gemini re-appends); use
   // dedupedRecords() for anything that aggregates token counts.
   allRecords() {
+    currentTzKey()
     const out = []
     const rootEarliest = new Map()
+    const hasHistory = this.history.size > 0
+    const ignoredByCli = hasHistory ? new Map() : null
     for (const [file, entry] of this.files.entries()) {
-      const root = findRoot(file, entry.parser?.roots)
-      const normRoot = root ? norm(root) : null
-      for (const r of entry.records) {
+      if (entry.normRoot === undefined && entry.parser?.roots) {
+        entry.normRoot = findNormRoot(file, entry.parser)
+      }
+      const normRoot = entry.normRoot || null
+      if (hasHistory) {
+        const keys = entry.state?.ignoredTurnKeys
+        if (Array.isArray(keys) && keys.length && entry.parser?.cli) {
+          let set = ignoredByCli.get(entry.parser.cli)
+          if (!set) {
+            set = new Set()
+            ignoredByCli.set(entry.parser.cli, set)
+          }
+          for (let k = 0; k < keys.length; k++) if (keys[k]) set.add(keys[k])
+        }
+      }
+      const recs = entry.records
+      if (!recs || !recs.length) continue
+      for (let i = 0; i < recs.length; i++) {
+        const r = recs[i]
         const rec = normRoot && !r.root ? { ...r, root: normRoot } : r
         out.push(rec)
-        const rk = rec.root ? norm(rec.root) : null
-        if (!rk) continue
-        const key = `${rec.cli}|${rk}`
-        const prev = rootEarliest.get(key)
-        if (prev === undefined || rec.ts < prev) rootEarliest.set(key, rec.ts)
+        if (hasHistory) {
+          const rk = rec.root ? (rec.root === normRoot ? normRoot : norm(rec.root)) : null
+          if (rk) {
+            const key = `${rec.cli}|${rk}`
+            const prev = rootEarliest.get(key)
+            if (prev === undefined || rec.ts < prev) rootEarliest.set(key, rec.ts)
+          }
+        }
       }
     }
+    if (!hasHistory) return out
+
+    // Single pass over `out` to index live dedupKeys, sessionIds, and earliest
+    // timestamps per CLI instead of rescanning all 170k+ records per CLI.
+    const liveDedupByCli = new Map()
+    const liveSessionByCli = new Map()
+    const earliestByCli = new Map()
+    const unrootedHistoryClis = new Set()
     for (const [cli, rows] of this.history) {
-      let parser = null
-      for (const entry of this.files.values()) {
-        if (entry.parser?.cli === cli) {
-          parser = entry.parser
+      if (!rows || !rows.length) continue
+      for (let i = 0; i < rows.length; i++) {
+        if (!rows[i].root) {
+          unrootedHistoryClis.add(cli)
           break
         }
       }
-      parser = parser || PARSERS.find((p) => p.cli === cli)
+    }
+    const legacyRecordsByCli = unrootedHistoryClis.size ? new Map() : null
+    const desktopRootByCli = new Map()
+    for (const cli of this.history.keys()) {
+      const parser = PARSERS.find((p) => p.cli === cli)
+      if (parser?.desktopRoot) desktopRootByCli.set(cli, norm(parser.desktopRoot))
+    }
+
+    for (let i = 0; i < out.length; i++) {
+      const r = out[i]
+      const cli = r.cli
+      if (!this.history.has(cli)) continue
+      const prevMin = earliestByCli.get(cli)
+      if (prevMin === undefined || r.ts < prevMin) earliestByCli.set(cli, r.ts)
+      if (r.dedupKey) {
+        let s = liveDedupByCli.get(cli)
+        if (!s) {
+          s = new Set()
+          liveDedupByCli.set(cli, s)
+        }
+        s.add(r.dedupKey)
+      }
+      if (r.sessionId && r.sessionId !== 'archived') {
+        let s = liveSessionByCli.get(cli)
+        if (!s) {
+          s = new Set()
+          liveSessionByCli.set(cli, s)
+        }
+        s.add(`session:${cli}:${r.sessionId}`)
+      }
+      if (legacyRecordsByCli && unrootedHistoryClis.has(cli)) {
+        const dRoot = desktopRootByCli.get(cli)
+        if (!dRoot || r.root !== dRoot) {
+          let arr = legacyRecordsByCli.get(cli)
+          if (!arr) {
+            arr = []
+            legacyRecordsByCli.set(cli, arr)
+          }
+          arr.push(r)
+        }
+      }
+    }
+
+    for (const [cli, rows] of this.history) {
+      if (!rows || !rows.length) continue
+      const parser = PARSERS.find((p) => p.cli === cli)
       const primaryRoot = parser?.roots?.[0]
       const defaultRoot = primaryRoot ? norm(primaryRoot) : null
-      const desktopRoot = parser?.desktopRoot ? norm(parser.desktopRoot) : null
+      const desktopRoot = desktopRootByCli.get(cli) || null
       let hasAnyRootCutoff = false
       let legacyMaxCutoff = -Infinity
       for (const [key, earliest] of rootEarliest) {
@@ -1000,7 +1585,7 @@ export class Store extends EventEmitter {
         hasAnyRootCutoff = true
         const rk = key.slice(cli.length + 1)
         if (rk !== desktopRoot) {
-          const c = hourStartLocal(earliest)
+          const c = hourStartLocalFast(earliest)
           if (c > legacyMaxCutoff) legacyMaxCutoff = c
         }
       }
@@ -1008,58 +1593,42 @@ export class Store extends EventEmitter {
         legacyMaxCutoff = Infinity
       }
       if (!hasAnyRootCutoff) {
-        let earliest = Infinity
-        for (const r of out) if (r.cli === cli && r.ts < earliest) earliest = r.ts
-        legacyMaxCutoff = Number.isFinite(earliest) ? hourStartLocal(earliest) : Infinity
+        const earliest = earliestByCli.get(cli)
+        legacyMaxCutoff = earliest !== undefined ? hourStartLocalFast(earliest) : Infinity
       }
-      const legacyLiveBuckets = new Map()
-      for (const r of dedupe(out.filter((x) => x.cli === cli && (!desktopRoot || x.root !== desktopRoot)))) {
-        const bKey = `${hourStartLocal(r.ts)}|${r.model}`
-        let b = legacyLiveBuckets.get(bKey)
-        if (!b) {
-          b = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, turns: 0 }
-          legacyLiveBuckets.set(bKey, b)
-        }
-        b.input += r.input
-        b.output += r.output
-        b.cacheRead += r.cacheRead
-        b.cacheCreate += r.cacheCreate
-        b.reasoning += r.reasoning
-        b.total += r.total
-        b.turns += r.turns || 1
-      }
-      const liveDedupKeys = new Set()
-      const liveSessionKeys = new Set()
-      const ignoredTurnKeys = new Set()
-      for (const r of out) {
-        if (r.cli !== cli) continue
-        if (r.dedupKey) liveDedupKeys.add(r.dedupKey)
-        if (r.sessionId && r.sessionId !== 'archived') {
-          liveSessionKeys.add(`session:${cli}:${r.sessionId}`)
+      let legacyLiveBuckets = null
+      if (unrootedHistoryClis.has(cli)) {
+        legacyLiveBuckets = new Map()
+        for (const r of dedupe(legacyRecordsByCli.get(cli) || [])) {
+          const bKey = `${hourStartLocalFast(r.ts)}|${r.model}`
+          let b = legacyLiveBuckets.get(bKey)
+          if (!b) {
+            b = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, total: 0, turns: 0 }
+            legacyLiveBuckets.set(bKey, b)
+          }
+          b.input += r.input
+          b.output += r.output
+          b.cacheRead += r.cacheRead
+          b.cacheCreate += r.cacheCreate
+          b.reasoning += r.reasoning
+          b.total += r.total
+          b.turns += r.turns || 1
         }
       }
-      // Turns the current parser saw on disk and chose not to count (Codex
-      // ambient suggestions) must not come back from usage_root_hourly parts.
-      // Deleted-file history still restores: those source lines are gone, so
-      // their keys are absent from ignoredTurnKeys.
-      for (const entry of this.files.values()) {
-        if (entry.parser?.cli !== cli) continue
-        const keys = entry.state?.ignoredTurnKeys
-        if (!Array.isArray(keys)) continue
-        for (const k of keys) if (k) ignoredTurnKeys.add(k)
-      }
-      const seenPartKeys = new Set(liveDedupKeys)
+      const liveSessionKeys = liveSessionByCli.get(cli) || EMPTY_SET
+      const ignoredTurnKeys = ignoredByCli.get(cli) || EMPTY_SET
+      const seenPartKeys = new Set(liveDedupByCli.get(cli) || EMPTY_SET)
       for (const r of rows) {
         if (r.root) {
           const earliest = rootEarliest.get(`${cli}|${r.root}`)
-          const cutoff = earliest !== undefined ? hourStartLocal(earliest) : Infinity
+          const cutoff = earliest !== undefined ? hourStartLocalFast(earliest) : Infinity
           if (Array.isArray(r.parts) && r.parts.length) {
             const kept = r.parts.filter((p) => {
               const key = p.dedupKey
               if (!key || key.startsWith('history:')) return r.ts < cutoff
               if (key.startsWith('session:')) {
                 if (liveSessionKeys.has(key)) return false
-                const seenKey = `${key}|${r.hour ?? hourStartLocal(r.ts)}|${r.model}`
+                const seenKey = `${key}|${r.hour ?? hourStartLocalFast(r.ts)}|${r.model}`
                 if (seenPartKeys.has(seenKey)) return false
                 seenPartKeys.add(seenKey)
                 return true
@@ -1080,7 +1649,7 @@ export class Store extends EventEmitter {
         if (r.ts >= legacyMaxCutoff) continue
         const rem = subtractLive(
           defaultRoot ? { ...r, root: defaultRoot } : r,
-          legacyLiveBuckets.get(`${hourStartLocal(r.ts)}|${r.model}`)
+          legacyLiveBuckets?.get(`${hourStartLocalFast(r.ts)}|${r.model}`)
         )
         if (rem) out.push(rem)
       }
@@ -1103,15 +1672,19 @@ export class Store extends EventEmitter {
     ) {
       let same = true
       let i = 0
+      const sf = prev.stampFiles
+      const sr = prev.stampRecs
+      const sl = prev.stampLens
+      const sx = prev.stampLasts
       for (const [file, entry] of this.files.entries()) {
         const recs = entry?.records
         const len = Array.isArray(recs) ? recs.length : 0
         const last = len ? recs[len - 1] : null
-        const s = prev.filesStamp[i++]
-        if (!s || s.file !== file || s.recs !== recs || s.len !== len || s.last !== last) {
+        if (sf[i] !== file || sr[i] !== recs || sl[i] !== len || sx[i] !== last) {
           same = false
           break
         }
+        i++
       }
       if (same) {
         let j = 0
@@ -1126,11 +1699,20 @@ export class Store extends EventEmitter {
       }
       if (same) return prev.result
     }
-    const filesStamp = []
+    const n = this.files.size
+    const stampFiles = new Array(n)
+    const stampRecs = new Array(n)
+    const stampLens = new Array(n)
+    const stampLasts = new Array(n)
+    let idx = 0
     for (const [file, entry] of this.files.entries()) {
       const recs = entry?.records
       const len = Array.isArray(recs) ? recs.length : 0
-      filesStamp.push({ file, recs, len, last: len ? recs[len - 1] : null })
+      stampFiles[idx] = file
+      stampRecs[idx] = recs
+      stampLens[idx] = len
+      stampLasts[idx] = len ? recs[len - 1] : null
+      idx++
     }
     const historyStamp = []
     for (const [cli, rows] of this.history.entries()) {
@@ -1142,7 +1724,10 @@ export class Store extends EventEmitter {
       tzKey,
       filesSize: this.files.size,
       historySize: this.history.size,
-      filesStamp,
+      stampFiles,
+      stampRecs,
+      stampLens,
+      stampLasts,
       historyStamp,
       result,
     }
@@ -1252,120 +1837,264 @@ export class Store extends EventEmitter {
     // 5 fixed built-in CLIs + whatever LiteLLM providers are currently active,
     // so a dynamic `litellm:<id>` cli id never hits a missing blank accumulator.
     const dynamicIds = this.pollers.map((p) => p.cli)
+    const dynamicIdsKey = dynamicIds.join('\0')
     const allCliIds = [...CLIS, ...dynamicIds]
     // Poller (LiteLLM) records carry synthetic timestamps — noon UTC of the
     // usage day, which can even sit in the local future — so they must never
     // win the "live" race below; pollers report real sync times instead.
     const pollerClis = new Set(dynamicIds)
     const blank = () => ({ total: 0, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, cost: 0, count: 0 })
-    const perCli = Object.fromEntries(allCliIds.map((c) => [c, blank()]))
+
+    // Tier-1 memo: all-time aggregates (perCli, perModel, perDay, sessions,
+    // projects, latest) depend ONLY on `(tzKey, records, dynamicIdsKey)` — not
+    // on `nowMs`. Nested per-CLI Maps avoid 500k+ temporary key concatenations
+    // per snapshot. On a base miss, window buckets are populated in the SAME
+    // single pass so we never loop twice over recent records.
+    const getNestedMap = (outer, cli) => {
+      let m = outer.get(cli)
+      if (!m) {
+        m = new Map()
+        outer.set(cli, m)
+      }
+      return m
+    }
+    const flattenNested = (outer) => {
+      const out = []
+      for (const inner of outer.values()) {
+        for (const v of inner.values()) out.push(v)
+      }
+      return out
+    }
+
     const todayPerCli = Object.fromEntries(allCliIds.map((c) => [c, blank()]))
     const weekPerCli = Object.fromEntries(allCliIds.map((c) => [c, blank()]))
     const monthPerCli = Object.fromEntries(allCliIds.map((c) => [c, blank()]))
-    const perModel = new Map()
     const todayPerModel = new Map()
     const weekPerModel = new Map()
     const monthPerModel = new Map()
-    const perDay = new Map() // dayKey -> { [cli]: total }
-    const sessionsMap = new Map()
     const todaySessionsMap = new Map()
-    const projectsMap = new Map()
-    const cliZeroTemplate = Object.fromEntries(allCliIds.map((c) => [c, 0]))
-    let latest = null
 
-    for (const r of records) {
-      const cost = costFor(r)
-      if (perCli[r.cli]) add(perCli[r.cli], r, cost)
-      const dk = dayKey(r.ts)
-      const isToday = r.ts >= dayStart && r.ts < dayEnd
-      // Keep week/month upper-unbounded so synthetic noon-UTC daily buckets
-      // (LiteLLM) in UTC+12..UTC+14 are not dropped when they land past local
-      // midnight, matching the prior >= weekStart / >= monthStart semantics.
-      const inWeek = r.ts >= weekStart
-      const inMonth = r.ts >= monthStart
-      if (isToday && todayPerCli[r.cli]) add(todayPerCli[r.cli], r, cost)
-      if (inWeek && weekPerCli[r.cli]) add(weekPerCli[r.cli], r, cost)
-      if (inMonth && monthPerCli[r.cli]) add(monthPerCli[r.cli], r, cost)
+    let base = this._snapshotBaseMemo
+    if (
+      !base ||
+      base.tzKey !== tzKey ||
+      base.records !== records ||
+      base.dynamicIdsKey !== dynamicIdsKey
+    ) {
+      const perCli = Object.fromEntries(allCliIds.map((c) => [c, blank()]))
+      const perModelByCli = new Map()
+      const perDay = new Map()
+      const sessionsByCli = new Map()
+      const projectsByCli = new Map()
+      const cliZeroTemplate = Object.fromEntries(allCliIds.map((c) => [c, 0]))
+      let latest = null
+      const recentCutoff = Math.min(Date.now(), nowMs) - 32 * 86400000
+      const recentRecords = []
 
-      // Model IDs are shared across CLIs/providers. Keep source identity so
-      // Cursor bootstrap rows cannot absorb AGY's use of the same Opus model.
-      const modelKey = JSON.stringify([r.cli, r.model])
-      const pricing = pricingInfoFor(r.model, r.cli)
-      if (!perModel.has(modelKey)) perModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
-      add(perModel.get(modelKey), r, cost)
+      for (let i = 0; i < records.length; i++) {
+        const r = records[i]
+        const cli = r.cli
+        const cost = costFor(r)
+        if (perCli[cli]) add(perCli[cli], r, cost)
+        const dk = dayKeyFast(r.ts)
+        if (r.ts >= recentCutoff) recentRecords.push(r)
 
-      if (isToday) {
-        if (!todayPerModel.has(modelKey)) todayPerModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
-        add(todayPerModel.get(modelKey), r, cost)
-      }
-      if (inWeek) {
-        if (!weekPerModel.has(modelKey)) weekPerModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
-        add(weekPerModel.get(modelKey), r, cost)
-      }
-      if (inMonth) {
-        if (!monthPerModel.has(modelKey)) monthPerModel.set(modelKey, { model: r.model, cli: r.cli, pricing, ...blank() })
-        add(monthPerModel.get(modelKey), r, cost)
-      }
+        const isToday = r.ts >= dayStart && r.ts < dayEnd
+        const inWeek = r.ts >= weekStart
+        const inMonth = r.ts >= monthStart
 
-      let d = perDay.get(dk)
-      if (!d) {
-        d = { day: dk, total: 0, ...cliZeroTemplate }
-        perDay.set(dk, d)
-      }
-      if (r.cli in d) d[r.cli] += r.total
-      d.total += r.total
-
-      const sKey = r.cli + '|' + r.sessionId
-      let s = sessionsMap.get(sKey)
-      if (!s) {
-        s = { cli: r.cli, sessionId: r.sessionId, project: r.project, model: r.model, total: 0, cost: 0, lastTs: 0 }
-        sessionsMap.set(sKey, s)
-      }
-      s.total += r.total
-      s.cost += cost
-      if (r.ts > s.lastTs) {
-        s.lastTs = r.ts
-        s.model = r.model
-        s.project = r.project
-      }
-
-      if (isToday) {
-        let ts = todaySessionsMap.get(sKey)
-        if (!ts) {
-          ts = { cli: r.cli, sessionId: r.sessionId, project: r.project, model: r.model, total: 0, cost: 0, lastTs: 0 }
-          todaySessionsMap.set(sKey, ts)
+        // Model IDs are shared across CLIs/providers. Nested per-CLI Maps keep
+        // source identity without allocating 170k concatenated key strings.
+        const cliModels = getNestedMap(perModelByCli, cli)
+        let pm = cliModels.get(r.model)
+        if (!pm) {
+          pm = { model: r.model, cli, pricing: pricingInfoFor(r.model, cli), ...blank() }
+          cliModels.set(r.model, pm)
         }
-        ts.total += r.total
-        ts.cost += cost
-        if (r.ts > ts.lastTs) {
-          ts.lastTs = r.ts
-          ts.model = r.model
-          ts.project = r.project
+        add(pm, r, cost)
+
+        if (isToday) {
+          if (todayPerCli[cli]) add(todayPerCli[cli], r, cost)
+          const tModels = getNestedMap(todayPerModel, cli)
+          let tm = tModels.get(r.model)
+          if (!tm) {
+            tm = { model: r.model, cli, pricing: pm.pricing, ...blank() }
+            tModels.set(r.model, tm)
+          }
+          add(tm, r, cost)
+          const tSess = getNestedMap(todaySessionsMap, cli)
+          let ts = tSess.get(r.sessionId)
+          if (!ts) {
+            ts = { cli, sessionId: r.sessionId, project: r.project, model: r.model, total: 0, cost: 0, lastTs: 0 }
+            tSess.set(r.sessionId, ts)
+          }
+          ts.total += r.total
+          ts.cost += cost
+          if (r.ts > ts.lastTs) {
+            ts.lastTs = r.ts
+            ts.model = r.model
+            ts.project = r.project
+          }
+        }
+        if (inWeek) {
+          if (weekPerCli[cli]) add(weekPerCli[cli], r, cost)
+          const wModels = getNestedMap(weekPerModel, cli)
+          let wm = wModels.get(r.model)
+          if (!wm) {
+            wm = { model: r.model, cli, pricing: pm.pricing, ...blank() }
+            wModels.set(r.model, wm)
+          }
+          add(wm, r, cost)
+        }
+        if (inMonth) {
+          if (monthPerCli[cli]) add(monthPerCli[cli], r, cost)
+          const mModels = getNestedMap(monthPerModel, cli)
+          let mm = mModels.get(r.model)
+          if (!mm) {
+            mm = { model: r.model, cli, pricing: pm.pricing, ...blank() }
+            mModels.set(r.model, mm)
+          }
+          add(mm, r, cost)
+        }
+
+        let d = perDay.get(dk)
+        if (!d) {
+          d = { day: dk, total: 0, ...cliZeroTemplate }
+          perDay.set(dk, d)
+        }
+        if (cli in d) d[cli] += r.total
+        d.total += r.total
+
+        const cliSessions = getNestedMap(sessionsByCli, cli)
+        let s = cliSessions.get(r.sessionId)
+        if (!s) {
+          s = { cli, sessionId: r.sessionId, project: r.project, model: r.model, total: 0, cost: 0, lastTs: 0 }
+          cliSessions.set(r.sessionId, s)
+        }
+        s.total += r.total
+        s.cost += cost
+        if (r.ts > s.lastTs) {
+          s.lastTs = r.ts
+          s.model = r.model
+          s.project = r.project
+        }
+
+        const proj = r.project || '(unknown)'
+        const cliProjects = getNestedMap(projectsByCli, cli)
+        let p = cliProjects.get(proj)
+        if (!p) {
+          p = { cli, sessionId: cli + '|' + proj, project: proj, total: 0, cost: 0, lastTs: 0 }
+          cliProjects.set(proj, p)
+        }
+        p.total += r.total
+        p.cost += cost
+        if (r.ts > p.lastTs) p.lastTs = r.ts
+
+        if (!pollerClis.has(cli) && (!latest || r.ts > latest.ts)) latest = r
+      }
+
+      let sessionCount = 0
+      const allSessionIter = (function* () {
+        for (const inner of sessionsByCli.values()) {
+          sessionCount += inner.size
+          for (const v of inner.values()) yield v
+        }
+      })()
+      const allProjectIter = (function* () {
+        for (const inner of projectsByCli.values()) {
+          for (const v of inner.values()) yield v
+        }
+      })()
+
+      base = {
+        tzKey,
+        records,
+        dynamicIdsKey,
+        recentCutoff,
+        recentRecords,
+        perCli,
+        allTotals: sumCli(perCli),
+        perModelList: flattenNested(perModelByCli).sort((a, b) => b.total - a.total),
+        perModelByCli,
+        perDayList: [...perDay.values()].sort((a, b) => a.day.localeCompare(b.day)).slice(-30),
+        recentSessions: topK(allSessionIter, 12, (a, b) => b.lastTs - a.lastTs),
+        recentProjects: topK(allProjectIter, 12, (a, b) => b.total - a.total),
+        sessionCount,
+        latest,
+      }
+      this._snapshotBaseMemo = base
+    } else {
+      // Tier-2 warm path: reuse cached all-time base and scan only recentRecords.
+      const windowSrc =
+        Math.min(dayStart, monthStart) >= base.recentCutoff ? base.recentRecords : records
+      for (let i = 0; i < windowSrc.length; i++) {
+        const r = windowSrc[i]
+        const isToday = r.ts >= dayStart && r.ts < dayEnd
+        const inWeek = r.ts >= weekStart
+        const inMonth = r.ts >= monthStart
+        if (!isToday && !inWeek && !inMonth) continue
+        const cli = r.cli
+        const cost = costFor(r)
+        const pricing = base.perModelByCli.get(cli)?.get(r.model)?.pricing || pricingInfoFor(r.model, cli)
+
+        if (isToday) {
+          if (todayPerCli[cli]) add(todayPerCli[cli], r, cost)
+          const tModels = getNestedMap(todayPerModel, cli)
+          let tm = tModels.get(r.model)
+          if (!tm) {
+            tm = { model: r.model, cli, pricing, ...blank() }
+            tModels.set(r.model, tm)
+          }
+          add(tm, r, cost)
+          const tSess = getNestedMap(todaySessionsMap, cli)
+          let ts = tSess.get(r.sessionId)
+          if (!ts) {
+            ts = { cli, sessionId: r.sessionId, project: r.project, model: r.model, total: 0, cost: 0, lastTs: 0 }
+            tSess.set(r.sessionId, ts)
+          }
+          ts.total += r.total
+          ts.cost += cost
+          if (r.ts > ts.lastTs) {
+            ts.lastTs = r.ts
+            ts.model = r.model
+            ts.project = r.project
+          }
+        }
+        if (inWeek) {
+          if (weekPerCli[cli]) add(weekPerCli[cli], r, cost)
+          const wModels = getNestedMap(weekPerModel, cli)
+          let wm = wModels.get(r.model)
+          if (!wm) {
+            wm = { model: r.model, cli, pricing, ...blank() }
+            wModels.set(r.model, wm)
+          }
+          add(wm, r, cost)
+        }
+        if (inMonth) {
+          if (monthPerCli[cli]) add(monthPerCli[cli], r, cost)
+          const mModels = getNestedMap(monthPerModel, cli)
+          let mm = mModels.get(r.model)
+          if (!mm) {
+            mm = { model: r.model, cli, pricing, ...blank() }
+            mModels.set(r.model, mm)
+          }
+          add(mm, r, cost)
         }
       }
-
-      const proj = r.project || '(unknown)'
-      const pKey = r.cli + '|' + proj
-      let p = projectsMap.get(pKey)
-      if (!p) {
-        p = { cli: r.cli, sessionId: pKey, project: proj, total: 0, cost: 0, lastTs: 0 }
-        projectsMap.set(pKey, p)
-      }
-      p.total += r.total
-      p.cost += cost
-      if (r.ts > p.lastTs) p.lastTs = r.ts
-
-      if (!pollerClis.has(r.cli) && (!latest || r.ts > latest.ts)) latest = r
     }
 
     // Pollers compete for "live" via their real last-sync-with-new-usage time.
+    let latest = base.latest
     for (const p of this.pollers) {
       const lc = p.liveCandidate?.()
       if (lc && (!latest || lc.ts > latest.ts)) latest = lc
     }
 
-    const sessions = [...sessionsMap.values()].sort((a, b) => b.lastTs - a.lastTs)
-    const todaySessions = [...todaySessionsMap.values()].sort((a, b) => b.lastTs - a.lastTs)
+    const todaySessIter = (function* () {
+      for (const inner of todaySessionsMap.values()) {
+        for (const v of inner.values()) yield v
+      }
+    })()
 
     const value = {
       generatedAt: now.getTime(),
@@ -1373,24 +2102,24 @@ export class Store extends EventEmitter {
       // weekStart and monthStart are rolling 7d / 30d cutoffs before now.
       ranges: { dayStart, dayEnd, weekStart, monthStart },
       totals: {
-        all: sumCli(perCli),
+        all: base.allTotals,
         today: sumCli(todayPerCli),
         week: sumCli(weekPerCli),
         month: sumCli(monthPerCli),
       },
-      perCli,
+      perCli: base.perCli,
       todayPerCli,
       weekPerCli,
       monthPerCli,
-      perModel: [...perModel.values()].sort((a, b) => b.total - a.total),
-      todayPerModel: [...todayPerModel.values()].sort((a, b) => b.total - a.total),
-      weekPerModel: [...weekPerModel.values()].sort((a, b) => b.total - a.total),
-      monthPerModel: [...monthPerModel.values()].sort((a, b) => b.total - a.total),
-      perDay: [...perDay.values()].sort((a, b) => a.day.localeCompare(b.day)).slice(-30),
-      recentSessions: sessions.slice(0, 12),
-      todayRecentSessions: todaySessions.slice(0, 12),
-      recentProjects: [...projectsMap.values()].sort((a, b) => b.total - a.total).slice(0, 12),
-      sessionCount: sessions.length,
+      perModel: base.perModelList,
+      todayPerModel: flattenNested(todayPerModel).sort((a, b) => b.total - a.total),
+      weekPerModel: flattenNested(weekPerModel).sort((a, b) => b.total - a.total),
+      monthPerModel: flattenNested(monthPerModel).sort((a, b) => b.total - a.total),
+      perDay: base.perDayList,
+      recentSessions: base.recentSessions,
+      todayRecentSessions: topK(todaySessIter, 12, (a, b) => b.lastTs - a.lastTs),
+      recentProjects: base.recentProjects,
+      sessionCount: base.sessionCount,
       live: latest
         ? { cli: latest.cli, model: latest.model, project: latest.project, ts: latest.ts }
         : null,
@@ -1422,7 +2151,7 @@ export class Store extends EventEmitter {
     // parsers (Cursor) and remote proxy pollers (LiteLLM) are refreshed by the
     // main process on app open, once per hour, and on manual refresh.
     await this.scanAllLocal({ fullSignature: false })
-    if (this._cacheDirty) this.scheduleCacheSave(2000)
+    if (this._cacheDirty) this.scheduleCacheSave(15000)
     // Stat-sweep fallback for writers the fs-event path goes deaf on. Codex
     // holds its rollout file open for the whole session and appends without
     // the mtime ever changing: the OS event does fire, but chokidar stats the
@@ -1461,17 +2190,21 @@ export class Store extends EventEmitter {
       if (parser && !parser.network) this._queueRescan(base)
     }
     let chokidarMod = null
+    this._watchedRoots.clear()
     for (const root of roots) {
       if (!fs.existsSync(root)) continue
+      const nr = normRootCached(root)
       try {
         const watcher = fs.watch(root, { recursive: true }, (_eventType, filename) => {
           if (typeof filename !== 'string' || !filename) return
           onWatchFile(path.join(root, filename))
         })
         watcher.on('error', (err) => {
+          this._watchedRoots.delete(nr)
           console.warn(`fs.watch error for ${root}:`, err?.message || err)
         })
         this.watchers.push(watcher)
+        this._watchedRoots.add(nr)
       } catch {
         if (!chokidarMod) chokidarMod = (await import('chokidar')).default
         const watcher = chokidarMod.watch(root, {
@@ -1485,6 +2218,7 @@ export class Store extends EventEmitter {
         })
         watcher.on('add', onWatchFile).on('change', onWatchFile).on('unlink', onWatchFile)
         this.watchers.push(watcher)
+        this._watchedRoots.add(nr)
       }
     }
     this.emit('update', this.snapshot())
@@ -1518,10 +2252,11 @@ export class Store extends EventEmitter {
             entry &&
             entry.parser?.kind === 'path' &&
             !entry.parser.network &&
-            entry.size >= LARGE_WATCH_BYTES &&
             entry.lastParsedAt
           ) {
-            const waitMs = LARGE_WATCH_COOLDOWN_MS - (Date.now() - entry.lastParsedAt)
+            const totalBytes = (entry.size || 0) + (entry.sidecarBytes || 0)
+            const cooldownMs = totalBytes >= LARGE_WATCH_BYTES ? LARGE_WATCH_COOLDOWN_MS : PATH_WATCH_MIN_COOLDOWN_MS
+            const waitMs = cooldownMs - (Date.now() - entry.lastParsedAt)
             if (waitMs > 0) {
               deferred.push(f)
               deferredDelay = deferredDelay == null ? waitMs : Math.min(deferredDelay, waitMs)
@@ -1563,6 +2298,7 @@ export class Store extends EventEmitter {
     if (this._pending) this._pending.clear()
     for (const w of this.watchers) await w.close()
     this.watchers = []
+    this._watchedRoots.clear()
     for (const t of this._pollTimers) clearInterval(t)
     this._pollTimers = []
   }
@@ -1641,8 +2377,9 @@ function currentTzKey() {
   return _tzKey
 }
 
-function dayKey(ms) {
-  currentTzKey()
+const EMPTY_SET = new Set()
+
+function dayKeyFast(ms) {
   const q = Math.floor(ms / 900000)
   let k = _dayKeyCache.get(q)
   if (k !== undefined) return k
@@ -1656,8 +2393,12 @@ function dayKey(ms) {
   return k
 }
 
-function hourStartLocal(ms) {
+function dayKey(ms) {
   currentTzKey()
+  return dayKeyFast(ms)
+}
+
+function hourStartLocalFast(ms) {
   const q = Math.floor(ms / 900000)
   let h = _hourStartCache.get(q)
   if (h !== undefined) return h
@@ -1667,6 +2408,11 @@ function hourStartLocal(ms) {
   if (_hourStartCache.size > 50000) _hourStartCache.clear()
   _hourStartCache.set(q, h)
   return h
+}
+
+function hourStartLocal(ms) {
+  currentTzKey()
+  return hourStartLocalFast(ms)
 }
 
 const ARCHIVE_HOUR_MS = 3600 * 1000
@@ -1761,12 +2507,23 @@ function sumParts(r, parts) {
 
 // Canonical path form for slash/case-insensitive prefix matching on Windows,
 // so config roots tolerate forward or back slashes.
+const _normRootCache = new Map()
 function norm(p) {
   return path.resolve(p).replace(/\\/g, '/').toLowerCase()
 }
 
+function normRootCached(r) {
+  let nr = _normRootCache.get(r)
+  if (nr === undefined) {
+    nr = internStr(norm(r).replace(/\/+$/, ''))
+    if (_normRootCache.size > 2000) _normRootCache.clear()
+    _normRootCache.set(r, nr)
+  }
+  return nr
+}
+
 function inRoot(normFile, root) {
-  const nr = norm(root).replace(/\/+$/, '')
+  const nr = normRootCached(root)
   return normFile === nr || normFile.startsWith(nr + '/')
 }
 
@@ -1774,8 +2531,25 @@ function findRoot(file, roots) {
   if (!Array.isArray(roots)) return null
   const f = norm(file)
   let best = null
+  let bestLen = -1
   for (const r of roots) {
-    if (inRoot(f, r) && (!best || norm(r).length > norm(best).length)) best = r
+    const nr = normRootCached(r)
+    if ((f === nr || f.startsWith(nr + '/')) && nr.length > bestLen) {
+      best = r
+      bestLen = nr.length
+    }
+  }
+  return best
+}
+
+function findNormRoot(file, parser) {
+  const roots = parser?.roots
+  if (!Array.isArray(roots) || !roots.length) return null
+  const f = norm(file)
+  let best = null
+  for (const r of roots) {
+    const nr = normRootCached(r)
+    if ((f === nr || f.startsWith(nr + '/')) && (!best || nr.length > best.length)) best = nr
   }
   return best
 }
@@ -1845,8 +2619,8 @@ export async function readRange(file, start, end) {
   }
 }
 
-async function walk(root, match, sidecarSuffixes = []) {
-  const files = []
+async function walkAll(root, sidecarSuffixes = []) {
+  const allFiles = []
   const existingSidecars = sidecarSuffixes.length ? new Set() : null
   const failedDirs = []
   async function rec(dir) {
@@ -1860,12 +2634,47 @@ async function walk(root, match, sidecarSuffixes = []) {
     for (const e of entries) {
       const full = path.join(dir, e.name)
       if (e.isDirectory()) await rec(full)
-      else if (match(full)) files.push(full)
-      else if (existingSidecars && sidecarSuffixes.some((s) => e.name.endsWith(s))) {
-        existingSidecars.add(full)
+      else {
+        allFiles.push(full)
+        if (existingSidecars && sidecarSuffixes.some((s) => e.name.endsWith(s))) {
+          existingSidecars.add(full)
+        }
       }
     }
   }
   await rec(root)
-  return { files, existingSidecars, failedDirs }
+  return { allFiles, existingSidecars, failedDirs }
+}
+
+async function walk(root, match, sidecarSuffixes = []) {
+  const { allFiles, existingSidecars, failedDirs } = await walkAll(root, sidecarSuffixes)
+  return { files: allFiles.filter((f) => match(f)), existingSidecars, failedDirs }
+}
+
+// Select top-K items according to `cmp(a, b) < 0` in O(N * K) without sorting
+// all 29k+ session/project objects.
+function topK(iterable, k, cmp) {
+  const top = []
+  for (const item of iterable) {
+    if (top.length < k) {
+      top.push(item)
+      let i = top.length - 1
+      while (i > 0 && cmp(top[i], top[i - 1]) < 0) {
+        const tmp = top[i]
+        top[i] = top[i - 1]
+        top[i - 1] = tmp
+        i--
+      }
+    } else if (cmp(item, top[k - 1]) < 0) {
+      top[k - 1] = item
+      let i = k - 1
+      while (i > 0 && cmp(top[i], top[i - 1]) < 0) {
+        const tmp = top[i]
+        top[i] = top[i - 1]
+        top[i - 1] = tmp
+        i--
+      }
+    }
+  }
+  return top
 }

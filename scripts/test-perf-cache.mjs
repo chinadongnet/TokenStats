@@ -353,6 +353,7 @@ try {
   }
 
   // 7. Native recursive fs.watch live delivery (subdirectory creation + file write, < 3s)
+  //    plus zero-readdir hotOnly sweep while watchers are active
   const watchStore = new Store()
   await watchStore.start()
   try {
@@ -384,11 +385,88 @@ try {
       }) + '\n'
     )
     await waitUpdate
+
+    // With native watchers active, hotOnly sweeps must not walk watched roots.
+    let readdirCalls = 0
+    const origReaddirWatch = fsp.readdir
+    fsp.readdir = async (...args) => {
+      readdirCalls++
+      return origReaddirWatch.apply(fsp, args)
+    }
+    try {
+      await watchStore.scanAllLocal({ fullSignature: false, honorCooldown: true, hotOnly: true })
+      assert.equal(readdirCalls, 0, 'hotOnly sweep with active watchers must skip directory readdir')
+    } finally {
+      fsp.readdir = origReaddirWatch
+    }
   } finally {
     await watchStore.stop()
   }
 
-  console.log('B-tree/WAL overflow parity, parse cache, no-op suppression, pruning & native recursive watch: ok')
+  // 8. Incremental AGY B-tree + WAL tailing: no-op returns prevRecords ref,
+  //    appended generation resolves step timestamp via reverse scan bit-for-bit
+  {
+    const incState = {}
+    const fb = (await fsp.stat(bigDbPath)).mtimeMs
+    const initial = await parseFileBtree(bigDbPath, fb, { prevRecords: [], state: incState })
+    assert.equal(initial.length, 45)
+    assert.equal(incState.agyLastIdx, 44)
+
+    const incDb = new DatabaseSync(bigDbPath)
+    try {
+      incDb.prepare('INSERT INTO noise VALUES (2, ?)').run('another-noop')
+      const afterNoop = await parseFileBtree(bigDbPath, fb, { prevRecords: initial, state: incState })
+      assert.equal(afterNoop, initial, 'incremental B-tree parse with no new gen_metadata must return prevRecords ref')
+
+      const nextTs = 1796009999
+      incDb.prepare('INSERT INTO steps VALUES (?, 15, 0, ?, ?, ?)').run(45, 'inc-note', stepMeta(nextTs, 'resp-45'), Buffer.from('small'))
+      incDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(45, genBlob(777, 88, 999, 11, 'resp-45'))
+      const afterAppend = await parseFileBtree(bigDbPath, fb, { prevRecords: initial, state: incState })
+      const sqljsParity = await parseFileSqlJs(bigDbPath, fb)
+      assert.equal(afterAppend.length, 46)
+      assert.equal(incState.agyLastIdx, 45)
+      assert.deepEqual(afterAppend, sqljsParity, 'incremental AGY append must match sql.js bit-for-bit')
+    } finally {
+      incDb.close()
+    }
+  }
+
+  // 9. Chunked (>1 MiB) JSONL ingestion parity & incomplete-tail preservation
+  {
+    const bigJsonl = path.join(process.env.AIMON_CLAUDE_ROOT, 'proj-a', 'chunked-big.jsonl')
+    const padLine = JSON.stringify({ type: 'progress', pad: 'x'.repeat(8192) }) + '\n'
+    const usageLine1 =
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-04T03:00:00.000Z',
+        sessionId: 'sess-chunk',
+        cwd: 'E:/work/proj-a',
+        requestId: 'req-ch1',
+        message: { id: 'msg-ch1', model: 'claude-opus-5-5', usage: { input_tokens: 111, output_tokens: 22, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+      }) + '\n'
+    const usageLine2 =
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-04T03:01:00.000Z',
+        sessionId: 'sess-chunk',
+        cwd: 'E:/work/proj-a',
+        requestId: 'req-ch2',
+        message: { id: 'msg-ch2', model: 'claude-opus-5-5', usage: { input_tokens: 333, output_tokens: 44, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+      }) + '\n'
+    // >1.5 MiB total with usage lines straddling multiple 1 MiB chunk boundaries
+    await fsp.writeFile(bigJsonl, padLine.repeat(100) + usageLine1 + padLine.repeat(100) + usageLine2.slice(0, -10))
+    const chStore = new Store()
+    assert.equal(await chStore.ingestFile(bigJsonl), true)
+    assert.equal(chStore.files.get(bigJsonl).records.length, 1)
+    assert.equal(chStore.files.get(bigJsonl).records[0].total, 133)
+    await fsp.appendFile(bigJsonl, usageLine2.slice(-10))
+    assert.equal(await chStore.ingestFile(bigJsonl), true)
+    assert.equal(chStore.files.get(bigJsonl).records.length, 2)
+    assert.equal(chStore.files.get(bigJsonl).records[1].total, 377)
+    await fsp.rm(bigJsonl, { force: true })
+  }
+
+  console.log('B-tree/WAL incremental & overflow parity, streaming v4 cache, chunked JSONL, zero-readdir hot sweep & native recursive watch: ok')
 } finally {
   await fsp.rm(root, { recursive: true, force: true })
 }
