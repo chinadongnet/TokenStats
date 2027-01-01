@@ -1,38 +1,23 @@
-// Decode the ChatGPT desktop cache and, when ~/.codex/auth.json is present,
-// refresh the same account usage endpoints the app already calls.
-// Prints quota percents and model shares only — never tokens or cookies.
-import { refreshChatgptUsage, chatgptResetWindows, chatgptSnapshot, readChatgptCache } from '../src/main/core/chatgptUsage.js'
+// Refresh ChatGPT quota the same way the app does. Workspace token counts and
+// model-share allocations are not a statistics source. Prints quota percents
+// only — never tokens, cookies, or account identifiers.
+import { refreshChatgptUsage, chatgptResetWindows, chatgptSnapshot } from '../src/main/core/chatgptUsage.js'
 
-const cached = await readChatgptCache()
-if (!cached.usage?.windows?.length) {
-  console.error('no ChatGPT quota windows in the local cache')
-  process.exit(1)
-}
-
-await refreshChatgptUsage({ force: true })
+await refreshChatgptUsage({ force: true, includeBreakdown: false })
 const snap = chatgptSnapshot()
 const windows = chatgptResetWindows()
 if (!windows.length) {
   console.error('ChatGPT refresh produced no live quota windows')
   process.exit(1)
 }
+if (snap.tokenCountsAvailable || snap.tokens || snap.days) {
+  console.error('ChatGPT snapshot still exposes workspace token statistics')
+  process.exit(1)
+}
 
 console.log('source', snap.source)
 console.log('plan', snap.planType)
-console.log('currentModel', snap.currentModel)
-console.log('modelRange', snap.modelRange)
 for (const w of windows) {
   console.log(`window ${w.label} used=${w.usedPercent}% left=${w.remainingPercent}% reset=${new Date(w.resetsAt).toISOString()}`)
-}
-for (const m of snap.models) {
-  console.log(`model ${m.model} ${m.percent.toFixed(2)}%`)
-}
-if (!snap.models.length) {
-  console.error('no model usage rows')
-  process.exit(1)
-}
-if (snap.currentModel !== 'gpt-6.3-astra-wm' && !snap.models.some((m) => String(m.model).includes('astra'))) {
-  console.error('expected a ChatGPT Astra model in current model or usage rows')
-  process.exit(1)
 }
 console.log('ok')

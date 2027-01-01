@@ -8,9 +8,9 @@ import zlib from 'node:zlib'
 // ChatGPT desktop (ChatGPT.app, bundle com.openai.codex) keeps Work/Codex
 // quota and per-model usage on the ChatGPT account, not in ~/.codex/sessions.
 // The Codex card reads local rollout token logs and non-ambient desktop
-// generations. ChatGPT usage endpoints expose account-wide quota percents and
-// peak-normalized daily model shares, not token integers, so this module
-// normalizes shares per time scope and never invents token counts.
+// generations. Quota and model-share endpoints expose percents. The workspace
+// daily counts endpoint exposes text token totals. Model rows split that day
+// total by the day's non-ambient model share. A missing day is left missing.
 //
 // On macOS, SimpleCache (*_0 entries) under ~/Library/Caches/Codex can be
 // decoded directly; on Windows, Codex uses Chromium's Blockfile cache so
@@ -27,6 +27,7 @@ const AUTH_FILE = process.env.AIMON_CHATGPT_AUTH || path.join(home, '.codex', 'a
 const EOF_MAGIC = Buffer.from('d8410d97456ffaf4', 'hex')
 const USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
 const BREAKDOWN_URL = 'https://chatgpt.com/backend-api/wham/usage/daily-token-usage-breakdown'
+const WORKSPACE_COUNTS_URL = 'https://chatgpt.com/backend-api/wham/analytics/daily-workspace-usage-counts'
 const MIN_FETCH_INTERVAL_MS = 5 * 60 * 1000
 const ERROR_RETRY_MS = 2 * 60 * 1000
 const FETCH_TIMEOUT_MS = 15000
@@ -59,11 +60,14 @@ function emptyState() {
     authMode: null,
     windows: [],
     models: [],
+    modelDays: [],
     scopes: emptyScopes(),
     currentModel: null,
     modelRange: null,
     creditsBalance: null,
     tokenCountsAvailable: false,
+    days: [],
+    workspaceUser: '',
   }
 }
 
@@ -96,6 +100,7 @@ export function chatgptSnapshot() {
     currentModel: state.currentModel,
     modelRange: state.modelRange,
     models: state.models || [],
+    modelDays: state.modelDays || [],
     scopes: state.scopes || emptyScopes(),
     creditsBalance: state.creditsBalance,
     tokenCountsAvailable: false,
@@ -297,6 +302,147 @@ export function parseBreakdown(json, todayStr = ymd(new Date())) {
   return parseBreakdownScopes(json, todayStr)
 }
 
+export function parseBreakdownModelDays(json) {
+  const rows = Array.isArray(json?.data) ? json.data : []
+  return rows
+    .filter((row) => row?.date)
+    .map((row) => ({
+      date: String(row.date),
+      models: netModelsFromDay(row).map((m) => ({ model: m.model, percent: m.credits })),
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date))
+}
+
+export function parseWorkspaceCounts(json) {
+  const rows = Array.isArray(json?.data) ? json.data : []
+  const days = []
+  for (const row of rows) {
+    const totals = row?.totals || {}
+    const total = Number(totals.text_total_tokens)
+    if (!row?.date || !Number.isFinite(total) || total < 0) continue
+    const input = Number(totals.uncached_text_input_tokens)
+    const cacheRead = Number(totals.cached_text_input_tokens)
+    const output = Number(totals.text_output_tokens)
+    days.push({
+      date: String(row.date),
+      input: Number.isFinite(input) ? input : 0,
+      cacheRead: Number.isFinite(cacheRead) ? cacheRead : 0,
+      output: Number.isFinite(output) ? output : 0,
+      total,
+    })
+  }
+  days.sort((a, b) => a.date.localeCompare(b.date))
+  return days
+}
+
+function addDays(base, delta) {
+  const d = new Date(base)
+  d.setDate(d.getDate() + delta)
+  return d
+}
+
+function sumDays(days, start, end) {
+  const picked = days.filter((d) => d.date >= start && d.date <= end && d.total > 0)
+  if (!picked.length) return null
+  return picked.reduce(
+    (acc, d) => ({
+      date: d.date,
+      startDate: acc.startDate || d.date,
+      endDate: d.date,
+      input: acc.input + d.input,
+      cacheRead: acc.cacheRead + d.cacheRead,
+      output: acc.output + d.output,
+      total: acc.total + d.total,
+    }),
+    { startDate: null, endDate: null, input: 0, cacheRead: 0, output: 0, total: 0 }
+  )
+}
+
+// Split one day's workspace token total by that day's model weights.
+// Parts are integers and add back to the day total.
+export function allocateDayModels(total, models) {
+  const rows = (models || [])
+    .map((m) => ({ model: m.model, weight: Number(m.percent) || 0 }))
+    .filter((m) => m.model && m.weight > 0)
+  const weightSum = rows.reduce((sum, m) => sum + m.weight, 0)
+  const dayTotal = Math.round(Number(total) || 0)
+  if (!(dayTotal > 0) || !(weightSum > 0) || !rows.length) return []
+  const raw = rows.map((m) => {
+    const exact = (dayTotal * m.weight) / weightSum
+    const floor = Math.floor(exact)
+    return { model: m.model, weight: m.weight, floor, frac: exact - floor }
+  })
+  let left = dayTotal - raw.reduce((sum, m) => sum + m.floor, 0)
+  raw.sort((a, b) => b.frac - a.frac || b.weight - a.weight || a.model.localeCompare(b.model))
+  for (let i = 0; i < raw.length && left > 0; i++, left--) raw[i].floor += 1
+  return raw
+    .map((m) => ({
+      model: m.model,
+      total: m.floor,
+      percent: (100 * m.weight) / weightSum,
+      allocated: true,
+    }))
+    .filter((m) => m.total > 0)
+    .sort((a, b) => b.total - a.total || a.model.localeCompare(b.model))
+}
+
+function modelsForRange(days, modelDays, start, end) {
+  const byDate = new Map((modelDays || []).map((d) => [d.date, d.models || []]))
+  const totals = new Map()
+  for (const day of days || []) {
+    if (day.date < start || day.date > end || !(day.total > 0)) continue
+    for (const row of allocateDayModels(day.total, byDate.get(day.date))) {
+      const cur = totals.get(row.model) || { model: row.model, total: 0 }
+      cur.total += row.total
+      totals.set(row.model, cur)
+    }
+  }
+  const allocated = [...totals.values()].reduce((sum, m) => sum + m.total, 0)
+  if (!(allocated > 0)) return []
+  return [...totals.values()]
+    .map((m) => ({ ...m, percent: (100 * m.total) / allocated, allocated: true }))
+    .sort((a, b) => b.total - a.total || a.model.localeCompare(b.model))
+}
+
+function withModels(scope, days, modelDays, start, end) {
+  if (!scope) return null
+  return { ...scope, models: modelsForRange(days, modelDays, start, end) }
+}
+
+export function chatgptTokenScopes(now = new Date()) {
+  const days = state.days || []
+  const today = ymd(now)
+  const todayRow = days.find((d) => d.date === today && d.total > 0) || null
+  const latest = [...days].reverse().find((d) => d.total > 0) || null
+  const dayDisplay = todayRow
+    ? { ...todayRow, fallback: false }
+    : latest
+      ? { ...latest, fallback: true }
+      : null
+  const modelDays = state.modelDays || []
+  const weekStart = ymd(addDays(now, -6))
+  const monthStart = ymd(addDays(now, -29))
+  return {
+    today: todayRow ? { ...todayRow, models: modelsForRange(days, modelDays, today, today) } : null,
+    dayDisplay: dayDisplay
+      ? { ...dayDisplay, models: modelsForRange(days, modelDays, dayDisplay.date, dayDisplay.date) }
+      : null,
+    week: withModels(sumDays(days, weekStart, today), days, modelDays, weekStart, today),
+    month: withModels(sumDays(days, monthStart, today), days, modelDays, monthStart, today),
+    all: withModels(sumDays(days, '0000-00-00', '9999-99-99'), days, modelDays, '0000-00-00', '9999-99-99'),
+  }
+}
+
+function workspaceUserFromKey(key) {
+  const match = String(key).match(/https:\/\/chatgpt\.com\/backend-api\/wham\/analytics\/daily-workspace-usage-counts\?[^ \0]*/)
+  if (!match) return ''
+  try {
+    return new URL(match[0]).searchParams.get('workspace_user') || ''
+  } catch {
+    return ''
+  }
+}
+
 function decodeCacheFile(buf) {
   if (!buf || buf.length < 32) return null
   const keyLen = buf.readUInt32LE(12)
@@ -379,6 +525,7 @@ export async function readChatgptCache() {
   const entries = await readCacheEntries()
   const usage = newest(entries, (k) => k.includes('/backend-api/wham/usage') && !k.includes('/wham/usage/'))
   const breakdown = newest(entries, (k) => k.includes('/backend-api/wham/usage/daily-token-usage-breakdown'))
+  const workspace = newest(entries, (k) => k.includes('/backend-api/wham/analytics/daily-workspace-usage-counts'))
   const current = currentModelFromEntries(entries)
   const parsedUsage = usage ? parseUsage(usage.json, usage.mtimeMs) : null
   const parsedModels = breakdown
@@ -388,9 +535,13 @@ export async function readChatgptCache() {
     usage: parsedUsage,
     usageMtimeMs: usage?.mtimeMs || 0,
     models: parsedModels.models,
+    modelDays: breakdown ? parseBreakdownModelDays(breakdown.json) : [],
     modelRange: parsedModels.modelRange,
     scopes: parsedModels.scopes,
     breakdownMtimeMs: breakdown?.mtimeMs || 0,
+    days: workspace ? parseWorkspaceCounts(workspace.json) : [],
+    workspaceMtimeMs: workspace?.mtimeMs || 0,
+    workspaceUser: workspaceUserFromKey(workspace?.key || ''),
     currentModel: current?.model || null,
     currentModelAt: current?.updated ? current.updated * 1000 : 0,
   }
@@ -479,8 +630,8 @@ function applyState(next) {
     ...emptyState(),
     ...next,
     scopes,
-    ok: !!(next.windows?.length || next.models?.length || hasScopeModels(scopes) || next.currentModel),
-    tokenCountsAvailable: false,
+    ok: !!(next.windows?.length || next.models?.length || hasScopeModels(scopes) || next.currentModel || next.days?.some((d) => d.total > 0)),
+    tokenCountsAvailable: !!(next.days || []).some((d) => d.total > 0),
   }
 }
 
@@ -514,9 +665,12 @@ export async function refreshChatgptUsage({ force = false, includeBreakdown = fa
         }
       : null)
     let models = cached.models.length ? cached.models : (prevFresh ? state.models : [])
+    let modelDays = cached.modelDays?.length ? cached.modelDays : (prevFresh ? state.modelDays : [])
     let modelRange = cached.modelRange || (prevFresh ? state.modelRange : null)
     let scopes = hasScopeModels(cached.scopes) ? cached.scopes : (prevFresh ? state.scopes : emptyScopes())
-    let source = cached.usage || cached.models.length ? 'cache' : (prevFresh ? state.source : null)
+    let days = cached.days?.length ? cached.days : (prevFresh ? state.days : [])
+    let workspaceUser = cached.workspaceUser || (prevFresh ? state.workspaceUser : '')
+    let source = cached.usage || cached.models.length || days.length ? 'cache' : (prevFresh ? state.source : null)
     const nowDate = new Date()
     const today = ymd(nowDate)
     const utcToday = ymdUtc(nowDate)
@@ -545,12 +699,27 @@ export async function refreshChatgptUsage({ force = false, includeBreakdown = fa
           )
           const parsed = parseBreakdownScopes(breakdownJson, today)
           models = parsed.models
+          modelDays = parseBreakdownModelDays(breakdownJson)
           modelRange = parsed.modelRange
           scopes = parsed.scopes
           anyLiveOk = true
         } catch (err) {
           anyError = anyError || err
           console.warn('ChatGPT model breakdown refresh failed:', err?.message || err)
+        }
+        try {
+          const workspaceParams = new URLSearchParams({
+            start_date: startDate,
+            end_date: endDate,
+            group_by: 'day',
+          })
+          if (workspaceUser) workspaceParams.set('workspace_user', workspaceUser)
+          const workspaceJson = await fetchJson(`${WORKSPACE_COUNTS_URL}?${workspaceParams}`, auth)
+          days = parseWorkspaceCounts(workspaceJson)
+          anyLiveOk = true
+        } catch (err) {
+          anyError = anyError || err
+          console.warn('ChatGPT workspace token refresh failed:', err?.message || err)
         }
       }
       if (anyLiveOk) {
@@ -572,7 +741,10 @@ export async function refreshChatgptUsage({ force = false, includeBreakdown = fa
       authMode: auth?.authMode || (prevFresh ? state.authMode : null),
       windows: usage?.windows || [],
       models,
+      modelDays,
       scopes,
+      days,
+      workspaceUser,
       currentModel: cached.currentModel || (prevFresh ? state.currentModel : null),
       modelRange,
       creditsBalance: usage?.creditsBalance ?? null,

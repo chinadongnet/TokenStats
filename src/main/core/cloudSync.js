@@ -115,55 +115,25 @@ export function serializeSubscriptionsForCloud(subs) {
   }))
 }
 
-// Compact privacy-safe ChatGPT status summary for cloud sync: only plan type,
-// hashed account id, model shares per scope, and timestamps — never tokens,
-// cookies, emails, or conversation content.
+// Compact privacy-safe ChatGPT status summary for cloud sync: plan type,
+// hashed account id, and timestamps. Model shares and workspace token counts
+// are not statistics and are not synced. Never tokens, cookies, emails, or
+// conversation content.
 function serializeChatgptForCloud(chatgpt) {
   if (!chatgpt || !chatgpt.ok) return null
-  const cleanModels = (arr) =>
-    (Array.isArray(arr) ? arr : [])
-      .filter((m) => m && m.model && Number(m.percent) > 0)
-      .slice(0, 12)
-      .map((m) => ({
-        model: String(m.model),
-        percent: Math.round(Number(m.percent) * 10) / 10,
-        ...(m.speed ? { speed: String(m.speed) } : {}),
-      }))
-  const cleanScope = (sc) => {
-    if (!sc || typeof sc !== 'object') return { models: [], range: null, isFallback: false, activeDays: 0 }
-    return {
-      models: cleanModels(sc.models),
-      range: typeof sc.range === 'string' ? sc.range : null,
-      isFallback: Boolean(sc.isFallback),
-      activeDays: Number(sc.activeDays) || 0,
-    }
-  }
-  const scopes =
-    chatgpt.scopes && typeof chatgpt.scopes === 'object'
-      ? {
-          day: cleanScope(chatgpt.scopes.day),
-          week: cleanScope(chatgpt.scopes.week),
-          month: cleanScope(chatgpt.scopes.month),
-          all: cleanScope(chatgpt.scopes.all),
-        }
-      : null
   return {
     ok: true,
     source: chatgpt.source || null,
     fetchedAt: Number(chatgpt.fetchedAt) || 0,
     planType: chatgpt.planType || null,
     accountHash: chatgpt.accountHash || null,
-    currentModel: chatgpt.currentModel || null,
-    modelRange: chatgpt.modelRange || null,
-    models: cleanModels(chatgpt.models),
-    ...(scopes ? { scopes } : {}),
     tokenCountsAvailable: false,
   }
 }
 
 // The trimmed popup-state snapshot. Mirrors what App.jsx actually draws:
 // live-source quota windows only (estimates aren't drawn there either),
-// plus each plan's billing renewal, active plans' fees, and ChatGPT shares.
+// plus each plan's billing renewal and active plans' fees.
 export function buildStatusSnapshot({ db, store, liveByCli, chatgpt = null, appVersion }) {
   const now = Date.now()
   const subs = db.listSubscriptions()
