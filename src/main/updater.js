@@ -1,25 +1,30 @@
 // GitHub-release updater — the ONE channel TokenStats ships through.
 //
-// `npm run release` builds the NSIS installer, tags the commit and publishes both
-// to https://github.com/<REPO>/releases (see scripts/release.ps1). This module is
-// the other half: Settings → App asks GitHub what the newest release is, compares
-// it to the running version, downloads that release's installer and runs it
-// silently over the current install.
+// `npm run release` builds the Windows NSIS installer, tags the commit and
+// publishes the release to https://github.com/<REPO>/releases (see
+// scripts/release.ps1); GitHub Actions (.github/workflows/release-mac.yml) then
+// builds and attaches the macOS arm64 & x64 `.zip` bundles to the same release.
+// This module is the client half: Settings → Version checks GitHub for the
+// newest release, downloads the platform-matching asset (verifying Content-
+// Length + SHA-256), and applies it cleanly before relaunching:
+// - Windows: spawns the NSIS installer silently with `/S --updated --force-run`.
+// - macOS: pre-extracts the `.zip` with `/usr/bin/ditto` (preserving framework
+//   symlinks), validates the `.app` bundle, strips quarantine, and hands off to
+//   a detached `/bin/sh` helper that waits for this process to exit, atomically
+//   swaps the `.app` bundle (with rollback on error), and relaunches via `open`.
 //
-// Deliberately hand-rolled instead of electron-updater: the NSIS build is
-// unsigned and per-user, there is no latest.yml/staging feed to maintain, and the
-// whole flow is three HTTPS calls. Nothing here imports `electron` (except the
-// caller's app.quit(), which stays in index.js) so it can be exercised headlessly.
-//
-// The installer is one-click + `runAfterFinish`, so `/S` reinstalls over the old
-// copy and relaunches the app by itself — the caller just has to quit first, or
-// NSIS will fail to replace a locked TokenStats.exe.
+// Deliberately hand-rolled instead of electron-updater: builds are unsigned,
+// there is no latest.yml/staging feed to maintain, and nothing here imports
+// `electron` (app.quit() stays in index.js) so it can be tested headlessly.
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 // Override for forks/testing; format is 'owner/repo'.
 export const UPDATE_REPO = process.env.AIMON_UPDATE_REPO || 'chinadongnet/TokenStats'
@@ -119,20 +124,107 @@ async function getJson(url, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   )
 }
 
+// ---- platform & bundle helpers ---------------------------------------------
+
+// Resolve `/path/to/TokenStats.app` from a packaged macOS Electron execPath
+// (`/path/to/TokenStats.app/Contents/MacOS/TokenStats`). Returns null when not
+// running inside a standard `.app` bundle (e.g. unpackaged dev run).
+export function resolveMacAppBundlePath(execPath = process.execPath) {
+  if (typeof execPath !== 'string' || !execPath) return null
+  const normalized = execPath.replace(/\\/g, '/')
+  const match = normalized.match(/^(.*\.app)\/Contents\/MacOS\/[^/]+$/i)
+  return match ? match[1] : null
+}
+
+// Check whether the current installation supports one-click in-app self-update.
+// Returns `{ ok: true, targetPath? }` or `{ ok: false, reason }`:
+// - 'dev': unpackaged dev build (out/)
+// - 'unsupported': non-Windows, non-macOS platform
+// - 'readonly': macOS app launched directly from a mounted /Volumes/* image
+// - 'translocated': macOS Gatekeeper AppTranslocation read-only sandbox path
+// - 'unwritable': current user cannot write to the .app or its parent folder
+export function canSelfUpdate({
+  isPackaged = false,
+  platform = process.platform,
+  execPath = process.execPath,
+  checkWritable = true,
+} = {}) {
+  if (!isPackaged) return { ok: false, reason: 'dev' }
+  if (platform === 'win32') return { ok: true, targetPath: execPath || null }
+  if (platform !== 'darwin') return { ok: false, reason: 'unsupported' }
+
+  const bundlePath = resolveMacAppBundlePath(execPath)
+  if (!bundlePath) return { ok: false, reason: 'dev' }
+  if (/^\/Volumes\//i.test(bundlePath)) return { ok: false, reason: 'readonly', targetPath: bundlePath }
+  if (/\/AppTranslocation\//i.test(bundlePath)) return { ok: false, reason: 'translocated', targetPath: bundlePath }
+  if (checkWritable) {
+    try {
+      fs.accessSync(bundlePath, fs.constants.W_OK)
+      fs.accessSync(path.dirname(bundlePath), fs.constants.W_OK)
+    } catch {
+      return { ok: false, reason: 'unwritable', targetPath: bundlePath }
+    }
+  }
+  return { ok: true, targetPath: bundlePath }
+}
+
 // ---- check ------------------------------------------------------------------
 
-// The installer asset to download. release.ps1 uploads a dated
-// `TokenStats-Setup-<ver>-<stamp>.exe`; prefer one carrying this release's
-// version, then any Setup .exe, then any .exe at all.
-function pickAsset(assets, version) {
-  const exes = (assets || []).filter((a) => /\.exe$/i.test(a.name || ''))
+// Pick the platform/architecture-appropriate installer asset from a GitHub
+// release:
+// - Windows: `TokenStats-Setup-<ver>-<stamp>.exe` (or any Setup `.exe` / `.exe`)
+// - macOS: matching-arch `.zip` (`arm64` / `x64`, or `universal` fallback; on
+//   `x64`, electron-builder's default `*-mac.zip` without `arm64` also matches)
+export function pickAsset(assets, version, { platform = process.platform, arch = process.arch } = {}) {
+  const list = Array.isArray(assets) ? assets.filter((a) => a && typeof a.name === 'string') : []
   const v = String(version || '').replace(/^v/, '')
-  return (
-    exes.find((a) => v && a.name.includes(v) && /setup/i.test(a.name)) ||
-    exes.find((a) => /setup/i.test(a.name)) ||
-    exes[0] ||
-    null
-  )
+
+  if (platform === 'win32') {
+    const exes = list.filter((a) => /\.exe$/i.test(a.name))
+    return (
+      exes.find((a) => v && a.name.includes(v) && /setup/i.test(a.name)) ||
+      exes.find((a) => /setup/i.test(a.name)) ||
+      exes[0] ||
+      null
+    )
+  }
+
+  if (platform === 'darwin') {
+    const zips = list.filter(
+      (a) =>
+        /\.zip$/i.test(a.name) &&
+        !/(?:^|[-_.])(win|win32|win64|windows|linux|appimage)(?:[-_.]|$)/i.test(a.name)
+    )
+    const isArm64 = (name) => /(?:^|[-_.])(arm64|aarch64)(?:[-_.]|$)/i.test(name)
+    const isX64 = (name) => /(?:^|[-_.])(x64|x86_64|amd64|intel)(?:[-_.]|$)/i.test(name)
+    const isUniversal = (name) => /(?:^|[-_.])universal(?:[-_.]|$)/i.test(name)
+    const isMacNamed = (name) => /(?:^|[-_.])(mac|darwin|osx)(?:[-_.]|$)/i.test(name)
+    const hasVer = (name) => Boolean(v && name.includes(v))
+
+    if (arch === 'arm64') {
+      return (
+        zips.find((a) => hasVer(a.name) && isArm64(a.name)) ||
+        zips.find((a) => isArm64(a.name)) ||
+        zips.find((a) => hasVer(a.name) && isUniversal(a.name)) ||
+        zips.find((a) => isUniversal(a.name)) ||
+        null
+      )
+    }
+    if (arch === 'x64') {
+      return (
+        zips.find((a) => hasVer(a.name) && isX64(a.name)) ||
+        zips.find((a) => isX64(a.name)) ||
+        zips.find((a) => hasVer(a.name) && isUniversal(a.name)) ||
+        zips.find((a) => isUniversal(a.name)) ||
+        zips.find((a) => hasVer(a.name) && isMacNamed(a.name) && !isArm64(a.name)) ||
+        zips.find((a) => isMacNamed(a.name) && !isArm64(a.name)) ||
+        null
+      )
+    }
+    return zips.find((a) => hasVer(a.name) && isUniversal(a.name)) || zips.find((a) => isUniversal(a.name)) || null
+  }
+
+  return null
 }
 
 // { hasUpdate, current, latest, name, notes, publishedAt, htmlUrl, asset } — or
@@ -143,7 +235,10 @@ export async function checkForUpdate(currentVersion, opts = {}) {
     const rel = await getJson(API_LATEST, opts)
     const latest = String(rel.tag_name || rel.name || '').replace(/^v/, '')
     if (!latest) return { error: 'release has no version tag', current: currentVersion }
-    const asset = pickAsset(rel.assets, latest)
+    const asset = pickAsset(rel.assets, latest, {
+      platform: opts.platform ?? process.platform,
+      arch: opts.arch ?? process.arch,
+    })
     return {
       current: currentVersion,
       latest,
@@ -152,8 +247,8 @@ export async function checkForUpdate(currentVersion, opts = {}) {
       notes: rel.body || '',
       publishedAt: rel.published_at || null,
       htmlUrl: rel.html_url || RELEASES_URL,
-      // No .exe attached (source-only release): the UI falls back to "open the
-      // release page" instead of offering a one-click install.
+      // No platform installer attached (source-only or other-OS release): the UI
+      // falls back to "open the release page" instead of offering one-click install.
       asset: asset
         ? {
             name: asset.name,
@@ -273,25 +368,163 @@ export async function downloadUpdate(asset, onProgress, { timeoutMs = DOWNLOAD_T
 
 // ---- install ----------------------------------------------------------------
 
-// Runs the downloaded installer silently and detached, so it outlives the app it
-// is about to overwrite. The CALLER must quit right after — NSIS can't replace a
-// running TokenStats.exe.
-//
-// The flags are not optional, and `runAfterFinish` alone does NOT cover them:
-//   --force-run  electron-builder's one-click installer only relaunches the app
-//                when `${ifNot} ${Silent} ${orIf} ${isForceRun}`
-//                (app-builder-lib/templates/nsis/installSection.nsh). `/S` makes
-//                it silent, so without this the update installs and the app just
-//                never comes back — which is exactly what 0.2.30 → 0.2.31 did.
-//   --updated    tells the installer this is an update, not a first install: it
-//                then waits for the running app to exit instead of prompting
-//                about it, removes the old dir atomically, and keeps the user's
-//                existing shortcuts rather than recreating deleted ones.
-// Both are the same flags electron-updater passes; NSIS parses them via
-// StdUtils.TestParameter, which wants the `--flag` form.
-export function launchInstaller(file) {
-  if (!file || !fs.existsSync(file)) throw new Error('installer file is missing')
-  const child = spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
+const MAC_APPLY_SCRIPT = `#!/bin/sh
+set -u
+OLD_PID="$1"
+STAGED_APP="$2"
+TARGET_APP="$3"
+STAGE_DIR="$4"
+ZIP_FILE="$5"
+SELF_SCRIPT="$6"
+LOG_FILE="$7"
+
+log() {
+  printf '[%s] %s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+cleanup() {
+  rm -rf "$STAGE_DIR" "$ZIP_FILE" "$SELF_SCRIPT" 2>/dev/null || true
+}
+
+log "starting macOS update pid=$OLD_PID target=$TARGET_APP"
+
+# Wait up to 30s for the running Electron main process to exit cleanly
+i=0
+while [ "$i" -lt 150 ]; do
+  if ! kill -0 "$OLD_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+  i=$((i + 1))
+done
+if kill -0 "$OLD_PID" 2>/dev/null; then
+  log "timed out waiting for pid=$OLD_PID to exit; aborting swap"
+  cleanup
+  exit 1
+fi
+# Brief settle so helper processes release single-instance lock
+sleep 0.4
+
+NEW_APP="\${TARGET_APP}.new.$$"
+BACKUP_APP="\${TARGET_APP}.bak.$$"
+rm -rf "$NEW_APP" "$BACKUP_APP" 2>/dev/null || true
+
+# Copy into TARGET_APP's parent directory first so the final mv swap is atomic
+if ! /usr/bin/ditto "$STAGED_APP" "$NEW_APP" 2>>"$LOG_FILE"; then
+  log "ditto to $NEW_APP failed"
+  rm -rf "$NEW_APP" 2>/dev/null || true
+  cleanup
+  exit 1
+fi
+/usr/bin/xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
+
+if [ -e "$TARGET_APP" ]; then
+  if ! mv "$TARGET_APP" "$BACKUP_APP" 2>>"$LOG_FILE"; then
+    log "mv $TARGET_APP -> $BACKUP_APP failed"
+    rm -rf "$NEW_APP" 2>/dev/null || true
+    cleanup
+    exit 1
+  fi
+fi
+
+if ! mv "$NEW_APP" "$TARGET_APP" 2>>"$LOG_FILE"; then
+  log "mv $NEW_APP -> $TARGET_APP failed; rolling back"
+  if [ -e "$BACKUP_APP" ]; then
+    mv "$BACKUP_APP" "$TARGET_APP" 2>>"$LOG_FILE" || true
+  fi
+  rm -rf "$NEW_APP" 2>/dev/null || true
+  cleanup
+  exit 1
+fi
+
+rm -rf "$BACKUP_APP" 2>/dev/null || true
+log "swap succeeded; relaunching $TARGET_APP"
+/usr/bin/open -n "$TARGET_APP" 2>>"$LOG_FILE" || true
+cleanup
+exit 0
+`
+
+function findExtractedMacApp(stageDir) {
+  const entries = fs.readdirSync(stageDir, { withFileTypes: true })
+  const apps = entries.filter((e) => e.isDirectory() && /\.app$/i.test(e.name))
+  if (!apps.length) return null
+  const preferred = apps.find((e) => e.name.toLowerCase() === 'tokenstats.app') || apps[0]
+  const appPath = path.join(stageDir, preferred.name)
+  const plist = path.join(appPath, 'Contents', 'Info.plist')
+  const macosDir = path.join(appPath, 'Contents', 'MacOS')
+  if (!fs.existsSync(plist) || !fs.existsSync(macosDir)) return null
+  return appPath
+}
+
+async function launchMacUpdater(zipFile, { execPath = process.execPath, pid = process.pid } = {}) {
+  if (!/\.zip$/i.test(zipFile)) throw new Error('expected a .zip update package on macOS')
+  const check = canSelfUpdate({ isPackaged: true, platform: 'darwin', execPath })
+  if (!check.ok || !check.targetPath) {
+    const msgs = {
+      translocated: 'App is running from a translocated download path — move TokenStats.app to Applications first',
+      readonly: 'App is running from a read-only disk image — copy TokenStats.app to Applications first',
+      unwritable: 'Cannot write to TokenStats.app — check Applications folder permissions or install manually',
+    }
+    throw new Error(msgs[check.reason] || 'cannot determine macOS app bundle location')
+  }
+  const targetApp = check.targetPath
+  const dir = downloadDir()
+  fs.mkdirSync(dir, { recursive: true })
+  const stamp = `${Date.now()}-${process.pid}`
+  const stageDir = path.join(dir, `stage-${stamp}`)
+  fs.mkdirSync(stageDir, { recursive: true })
+
+  let stagedApp = null
+  try {
+    // Use macOS ditto (not unzip) so Electron framework symlinks and executable
+    // bits inside the .app bundle remain intact.
+    await execFileAsync('/usr/bin/ditto', ['-x', '-k', zipFile, stageDir], { timeout: 120000 })
+    stagedApp = findExtractedMacApp(stageDir)
+    if (!stagedApp) {
+      throw new Error('downloaded archive does not contain a valid TokenStats.app bundle')
+    }
+    try {
+      await execFileAsync('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', stagedApp], { timeout: 15000 })
+    } catch {
+      // quarantine attribute may not be present
+    }
+  } catch (err) {
+    try { fs.rmSync(stageDir, { recursive: true, force: true }) } catch {}
+    throw err
+  }
+
+  const scriptPath = path.join(dir, `apply-update-${stamp}.sh`)
+  const logPath = path.join(dir, 'last-update.log')
+  fs.writeFileSync(scriptPath, MAC_APPLY_SCRIPT.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o700 })
+
+  // Pass every path as a positional argument ($1..$7) rather than interpolating
+  // into shell source so spaces/quotes/special characters are completely safe.
+  const child = spawn(
+    '/bin/sh',
+    [scriptPath, String(pid), stagedApp, targetApp, stageDir, zipFile, scriptPath, logPath],
+    { detached: true, stdio: 'ignore' }
+  )
   child.unref()
   return true
+}
+
+// Runs the downloaded installer detached so it outlives the app it is about to
+// overwrite. The CALLER must quit right after.
+// - Windows: runs NSIS silently with `/S --updated --force-run` (replaces locked
+//   TokenStats.exe once the app exits, keeps shortcuts, and relaunches).
+// - macOS: pre-extracts and validates the `.zip` before returning, then spawns
+//   a detached `/bin/sh` helper that waits for PID exit, atomically swaps the
+//   `.app` bundle with rollback protection, and relaunches via `/usr/bin/open`.
+export async function launchInstaller(file, opts = {}) {
+  if (!file || !fs.existsSync(file)) throw new Error('installer file is missing')
+  const platform = opts.platform ?? process.platform
+  if (platform === 'darwin') {
+    return await launchMacUpdater(file, opts)
+  }
+  if (platform === 'win32') {
+    const child = spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' })
+    child.unref()
+    return true
+  }
+  throw new Error(`in-app installer is not supported on ${platform}`)
 }

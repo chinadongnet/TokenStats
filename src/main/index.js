@@ -30,7 +30,7 @@ import { isAutoLaunch, setAutoLaunch, ensureAutoLaunch, migrateLegacyRunKeys } f
 import { agyResetWindows, getAgyQuotaState, enableAgyQuota, disableAgyQuota, ensureAgyHook, AGY_MIRROR_PATH } from './agyQuota.js'
 import { makeTrayIcon } from './trayIcon.js'
 import { performSync, testCloudSync, normalizeEndpoint, DEFAULT_ENDPOINT } from './core/cloudSync.js'
-import { checkForUpdate, downloadUpdate, launchInstaller, UPDATE_REPO, RELEASES_URL } from './updater.js'
+import { canSelfUpdate, checkForUpdate, downloadUpdate, launchInstaller, UPDATE_REPO, RELEASES_URL } from './updater.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -362,19 +362,29 @@ function registerIpcHandlers() {
     return res
   })
 
-  // Updates — GitHub releases are the one distribution channel (see updater.js
-  // and scripts/release.ps1). Check is manual: no background polling, no auto
-  // install, so the app never restarts itself behind the user's back.
-  ipcMain.handle('update:app-info', () => ({
-    version: __APP_VERSION__,
-    buildTime: __BUILD_TIME__,
-    repo: UPDATE_REPO,
-    releasesUrl: RELEASES_URL,
-    // Gates the one-click install button: dev runs from out/ and can't be
-    // replaced by the installer, and the release asset is a Windows NSIS .exe,
-    // so a packaged macOS build must fall back to "open the releases page" too.
-    packaged: app.isPackaged && process.platform === 'win32',
-  }))
+  // Updates — GitHub releases are the one distribution channel (see updater.js,
+  // scripts/release.ps1, and .github/workflows/release-mac.yml). Check is
+  // manual: no background polling, no auto install, so the app never restarts
+  // itself behind the user's back.
+  ipcMain.handle('update:app-info', () => {
+    const selfUpdate = canSelfUpdate({
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+      execPath: process.execPath,
+    })
+    return {
+      version: __APP_VERSION__,
+      buildTime: __BUILD_TIME__,
+      repo: UPDATE_REPO,
+      releasesUrl: RELEASES_URL,
+      // Gates the one-click install button on both Windows (packaged NSIS) and
+      // macOS (writable packaged .app bundle outside /Volumes & AppTranslocation).
+      packaged: selfUpdate.ok,
+      selfUpdateReason: selfUpdate.ok ? null : selfUpdate.reason,
+      platform: process.platform,
+      arch: process.arch,
+    }
+  })
   ipcMain.handle('update:check', () => checkForUpdate(__APP_VERSION__))
   ipcMain.handle('update:download', async (e, asset) => {
     try {
@@ -387,10 +397,10 @@ function registerIpcHandlers() {
       return { ok: false, error: err.message || String(err) }
     }
   })
-  // Hands off to NSIS and quits: the installer can't overwrite a running exe.
-  // It brings the new version back up only because launchInstaller passes
-  // --force-run (runAfterFinish is suppressed by /S) — see updater.js.
-  ipcMain.handle('update:install', () => {
+  // Flushes local cache & SQLite DB, prepares/spawns the detached installer
+  // (Windows NSIS or macOS .app atomic swapper), then quits so the bundle/exe
+  // can be replaced cleanly and relaunched.
+  ipcMain.handle('update:install', async () => {
     try {
       store?.saveCacheSync()
     } catch (err) {
@@ -402,7 +412,11 @@ function registerIpcHandlers() {
       logMainError('update.install.flushPersist', err)
     }
     try {
-      launchInstaller(pendingInstaller)
+      await launchInstaller(pendingInstaller, {
+        platform: process.platform,
+        execPath: process.execPath,
+        pid: process.pid,
+      })
     } catch (err) {
       return { ok: false, error: err.message || String(err) }
     }

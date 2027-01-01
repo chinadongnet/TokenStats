@@ -23,6 +23,7 @@
     "icon": "node scripts/make-icon.mjs",
     "package": "electron-vite build && electron-builder --dir",
     "package:mac": "electron-vite build && electron-builder --mac --arm64 --dir",
+    "dist:mac": "electron-vite build && electron-builder --mac zip --arm64 --x64 --publish never",
     "release": "powershell -ExecutionPolicy Bypass -File scripts/release.ps1"
   },
   "dependencies": {
@@ -54,11 +55,14 @@
       "icon": "build/icon.ico"
     },
     "mac": {
+      "icon": "build/icon.png",
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
       "target": [
         {
           "target": "zip",
           "arch": [
-            "arm64"
+            "arm64",
+            "x64"
           ]
         }
       ],

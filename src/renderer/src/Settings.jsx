@@ -895,8 +895,8 @@ function CloudSyncCard() {
 }
 
 function UpdateRow() {
-  const [info, setInfo] = useState(null)      // { version, buildTime, repo, releasesUrl, packaged }
-  const [state, setState] = useState('idle')  // idle | checking | checked | downloading | ready
+  const [info, setInfo] = useState(null)      // { version, buildTime, repo, releasesUrl, packaged, selfUpdateReason }
+  const [state, setState] = useState('idle')  // idle | checking | checked | downloading | ready | installing
   const [res, setRes] = useState(null)        // checkForUpdate() result
   const [pct, setPct] = useState(0)
   const [error, setError] = useState(null)
@@ -926,9 +926,14 @@ function UpdateRow() {
   }
 
   async function install() {
+    setState('installing')
+    setError(null)
     // On success the app quits from under us, so only the failure path returns.
     const r = await window.api.updateInstall()
-    if (r && !r.ok) setError(t('set.installFailed', { error: r.error }))
+    if (r && !r.ok) {
+      setError(t('set.installFailed', { error: r.error }))
+      setState('ready')
+    }
   }
 
   const releases = () => window.api.updateOpenReleases(res?.htmlUrl || info?.releasesUrl)
@@ -936,6 +941,7 @@ function UpdateRow() {
   let status = null
   if (state === 'checking') status = t('set.checking')
   else if (error) status = error
+  else if (state === 'installing') status = t('set.installing')
   else if (state === 'ready') status = t('set.installReady')
   else if (state === 'downloading') status = t('set.downloading', { pct })
   else if (res?.error) status = t('set.updateCheckFailed', { error: res.error })
@@ -943,15 +949,19 @@ function UpdateRow() {
   else if (res?.hasUpdate) status = t('set.updateAvailable', { ver: res.latest, cur: res.current })
   else status = t('set.updateHint', { repo: info?.repo || '' })
 
-  // A dev build lives in out/, not %LOCALAPPDATA%\Programs — the NSIS installer
-  // would replace the installed copy, not this one, so don't offer it.
   const canInstall = res?.hasUpdate && res.asset && info?.packaged
+  const nonPackagedHint =
+    info?.selfUpdateReason === 'translocated' || info?.selfUpdateReason === 'readonly' || info?.selfUpdateReason === 'unwritable'
+      ? t('set.updateMacMoveToApps')
+      : info?.selfUpdateReason === 'unsupported'
+        ? t('set.updateUnsupportedPlatform')
+        : t('set.updateDevBuild')
 
   return (
     <div className="field-row" style={{ alignItems: 'flex-start', marginTop: 4 }}>
       <div className="field shrink" style={{ width: 200 }}>
         <label>{t('set.version')}</label>
-        <button className="btn" style={{ marginTop: 7 }} onClick={check} disabled={state === 'checking' || state === 'downloading'}>
+        <button className="btn" style={{ marginTop: 7 }} onClick={check} disabled={state === 'checking' || state === 'downloading' || state === 'installing'}>
           {state === 'checking' ? t('set.checking') : t('set.checkUpdate')}
         </button>
       </div>
@@ -961,8 +971,8 @@ function UpdateRow() {
           {t('set.versionLine', { ver: info?.version || __APP_VERSION__, built: info?.buildTime || __BUILD_TIME__ })}
         </div>
         <div className="muted small" style={{ marginTop: 4 }}>{status}</div>
-        {res?.hasUpdate && !info?.packaged && (
-          <div className="muted small" style={{ marginTop: 4 }}>{t('set.updateDevBuild')}</div>
+        {res?.hasUpdate && info && !info.packaged && (
+          <div className="muted small" style={{ marginTop: 4 }}>{nonPackagedHint}</div>
         )}
         {res?.hasUpdate && !res.asset && (
           <div className="muted small" style={{ marginTop: 4 }}>{t('set.updateNoAsset')}</div>
@@ -972,13 +982,17 @@ function UpdateRow() {
         )}
         {(res?.hasUpdate || res?.error) && (
           <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
-            {canInstall && state !== 'ready' && (
+            {canInstall && state !== 'ready' && state !== 'installing' && (
               <button className="btn primary" onClick={download} disabled={state === 'downloading'}>
                 {state === 'downloading' ? t('set.downloading', { pct }) : t('set.download')}
               </button>
             )}
-            {state === 'ready' && <button className="btn primary" onClick={install}>{t('set.installNow')}</button>}
-            <button className="btn" onClick={releases}>{t('set.openReleases')}</button>
+            {(state === 'ready' || state === 'installing') && (
+              <button className="btn primary" onClick={install} disabled={state === 'installing'}>
+                {state === 'installing' ? t('set.installing') : t('set.installNow')}
+              </button>
+            )}
+            <button className="btn" onClick={releases} disabled={state === 'installing'}>{t('set.openReleases')}</button>
           </div>
         )}
         {res?.hasUpdate && res.notes && (
