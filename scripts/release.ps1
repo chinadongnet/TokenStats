@@ -78,6 +78,7 @@ if (-not $NoBump -and -not $NoPublish) {
   gh release create "v$ver" (Join-Path 'dist' $dated) --title "TokenStats v$ver" --notes $notes
   if ($LASTEXITCODE -ne 0) { throw "gh release create failed for v$ver" }
   Write-Host "Published: https://github.com/chinadongnet/TokenStats/releases/tag/v$ver" -ForegroundColor Green
+  Write-Host 'GitHub Actions (release-mac.yml) will automatically build and attach macOS arm64/x64 .zip bundles to this release.' -ForegroundColor Cyan
 }
 
 if ($NoInstall) { Write-Host 'Skipped install (-NoInstall).' -ForegroundColor Yellow; return }

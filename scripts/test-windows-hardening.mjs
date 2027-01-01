@@ -172,10 +172,136 @@ try {
   fs.rmSync(tmpDir2, { recursive: true, force: true })
 }
 
-// 8. Updater keeps abort timeout active through stalled body consumption
-const { checkForUpdate, downloadUpdate } = await import('../src/main/updater.js')
+// 8. Updater keeps abort timeout active through stalled body consumption AND
+// supports both Windows (.exe) and macOS (arm64/x64/universal .zip) self-updates.
+const {
+  canSelfUpdate,
+  checkForUpdate,
+  downloadUpdate,
+  launchInstaller,
+  pickAsset,
+  resolveMacAppBundlePath,
+} = await import('../src/main/updater.js')
 const origUpdaterFetch = globalThis.fetch
 try {
+  // 8a. Cross-platform asset selection
+  const mixedAssets = [
+    { name: 'TokenStats-Setup-0.2.60-20270101-1500.exe', browser_download_url: 'https://example.invalid/win.exe', size: 85000000, digest: 'sha256:aaa' },
+    { name: 'TokenStats-0.2.60-mac-arm64.zip', browser_download_url: 'https://example.invalid/mac-arm64.zip', size: 92000000, digest: 'sha256:bbb' },
+    { name: 'TokenStats-0.2.60-mac-x64.zip', browser_download_url: 'https://example.invalid/mac-x64.zip', size: 96000000, digest: 'sha256:ccc' },
+  ]
+  assert.equal(pickAsset(mixedAssets, '0.2.60', { platform: 'win32', arch: 'x64' })?.name, 'TokenStats-Setup-0.2.60-20270101-1500.exe')
+  assert.equal(pickAsset(mixedAssets, '0.2.60', { platform: 'darwin', arch: 'arm64' })?.name, 'TokenStats-0.2.60-mac-arm64.zip')
+  assert.equal(pickAsset(mixedAssets, '0.2.60', { platform: 'darwin', arch: 'x64' })?.name, 'TokenStats-0.2.60-mac-x64.zip')
+  assert.equal(pickAsset(mixedAssets, '0.2.60', { platform: 'linux', arch: 'x64' }), null)
+
+  // Arch mismatch must NOT install wrong-arch binary (arm64 must not pick x64-only, x64 must not pick arm64-only)
+  const x64OnlyAssets = [
+    { name: 'TokenStats-Setup-0.2.60.exe' },
+    { name: 'TokenStats-0.2.60-mac-x64.zip' },
+  ]
+  assert.equal(pickAsset(x64OnlyAssets, '0.2.60', { platform: 'darwin', arch: 'arm64' }), null)
+  const arm64OnlyAssets = [
+    { name: 'TokenStats-Setup-0.2.60.exe' },
+    { name: 'TokenStats-0.2.60-mac-arm64.zip' },
+  ]
+  assert.equal(pickAsset(arm64OnlyAssets, '0.2.60', { platform: 'darwin', arch: 'x64' }), null)
+
+  // Universal zip works for both macOS architectures; default electron-builder *-mac.zip works for x64
+  const universalAssets = [{ name: 'TokenStats-0.2.60-universal-mac.zip' }]
+  assert.equal(pickAsset(universalAssets, '0.2.60', { platform: 'darwin', arch: 'arm64' })?.name, 'TokenStats-0.2.60-universal-mac.zip')
+  assert.equal(pickAsset(universalAssets, '0.2.60', { platform: 'darwin', arch: 'x64' })?.name, 'TokenStats-0.2.60-universal-mac.zip')
+  const legacyMacZip = [{ name: 'TokenStats-0.2.60-mac.zip' }]
+  assert.equal(pickAsset(legacyMacZip, '0.2.60', { platform: 'darwin', arch: 'x64' })?.name, 'TokenStats-0.2.60-mac.zip')
+  assert.equal(pickAsset(legacyMacZip, '0.2.60', { platform: 'darwin', arch: 'arm64' }), null)
+
+  // 8b. macOS bundle resolution & self-update eligibility checks
+  assert.equal(
+    resolveMacAppBundlePath('/Applications/TokenStats.app/Contents/MacOS/TokenStats'),
+    '/Applications/TokenStats.app'
+  )
+  assert.equal(
+    resolveMacAppBundlePath("/Users/Dong's Mac/Applications/TokenStats.app/Contents/MacOS/TokenStats"),
+    "/Users/Dong's Mac/Applications/TokenStats.app"
+  )
+  assert.equal(resolveMacAppBundlePath('/usr/local/bin/node'), null)
+
+  assert.deepEqual(canSelfUpdate({ isPackaged: false, platform: 'darwin', execPath: '/Applications/TokenStats.app/Contents/MacOS/TokenStats' }), {
+    ok: false,
+    reason: 'dev',
+  })
+  assert.equal(canSelfUpdate({ isPackaged: true, platform: 'win32', execPath: 'C:\\Apps\\TokenStats.exe' }).ok, true)
+  assert.equal(canSelfUpdate({ isPackaged: true, platform: 'linux', execPath: '/opt/TokenStats' }).reason, 'unsupported')
+  assert.equal(
+    canSelfUpdate({ isPackaged: true, platform: 'darwin', execPath: '/Volumes/TokenStats/TokenStats.app/Contents/MacOS/TokenStats', checkWritable: false }).reason,
+    'readonly'
+  )
+  assert.equal(
+    canSelfUpdate({
+      isPackaged: true,
+      platform: 'darwin',
+      execPath: '/private/var/folders/xx/yy/T/AppTranslocation/ABC123/d/TokenStats.app/Contents/MacOS/TokenStats',
+      checkWritable: false,
+    }).reason,
+    'translocated'
+  )
+  const macMockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tokenstats-mac-app-'))
+  try {
+    const fakeBundle = path.join(macMockDir, 'TokenStats.app')
+    const fakeMacOs = path.join(fakeBundle, 'Contents', 'MacOS')
+    fs.mkdirSync(fakeMacOs, { recursive: true })
+    const fakeExec = path.join(fakeMacOs, 'TokenStats')
+    fs.writeFileSync(fakeExec, '')
+    const writableCheck = canSelfUpdate({ isPackaged: true, platform: 'darwin', execPath: fakeExec })
+    assert.equal(writableCheck.ok, true, `expected writable mock .app bundle to allow self-update: ${JSON.stringify(writableCheck)}`)
+    assert.equal(writableCheck.targetPath, fakeBundle.replace(/\\/g, '/'))
+
+    // launchInstaller validates macOS package extension & bundle eligibility before spawning anything
+    const fakeExe = path.join(macMockDir, 'TokenStats.exe')
+    const fakeZip = path.join(macMockDir, 'TokenStats-0.2.60-mac-arm64.zip')
+    fs.writeFileSync(fakeExe, '')
+    fs.writeFileSync(fakeZip, '')
+    await assert.rejects(
+      launchInstaller(fakeExe, { platform: 'darwin', execPath: fakeExec }),
+      /expected a \.zip update package on macOS/
+    )
+    await assert.rejects(
+      launchInstaller(fakeZip, {
+        platform: 'darwin',
+        execPath: '/Volumes/TokenStats/TokenStats.app/Contents/MacOS/TokenStats',
+      }),
+      /read-only disk image/
+    )
+    await assert.rejects(
+      launchInstaller(fakeZip, {
+        platform: 'darwin',
+        execPath: '/private/var/folders/xx/T/AppTranslocation/123/d/TokenStats.app/Contents/MacOS/TokenStats',
+      }),
+      /translocated download path/
+    )
+    await assert.rejects(launchInstaller(fakeZip, { platform: 'linux' }), /not supported on linux/)
+  } finally {
+    fs.rmSync(macMockDir, { recursive: true, force: true })
+  }
+
+  // 8c. checkForUpdate returns platform-matching asset for macOS arm64
+  globalThis.fetch = async () => ({
+    status: 200,
+    headers: new Headers(),
+    text: async () =>
+      JSON.stringify({
+        tag_name: 'v0.2.60',
+        name: 'TokenStats v0.2.60',
+        body: 'macOS auto-update',
+        html_url: 'https://github.com/chinadongnet/TokenStats/releases/tag/v0.2.60',
+        assets: mixedAssets,
+      }),
+  })
+  const macCheck = await checkForUpdate('0.2.59', { platform: 'darwin', arch: 'arm64' })
+  assert.equal(macCheck.hasUpdate, true)
+  assert.equal(macCheck.asset?.name, 'TokenStats-0.2.60-mac-arm64.zip')
+  assert.equal(macCheck.asset?.digest, 'sha256:bbb')
+
   let checkSignalAborted = false
   globalThis.fetch = async (_url, init) => ({
     status: 200,
